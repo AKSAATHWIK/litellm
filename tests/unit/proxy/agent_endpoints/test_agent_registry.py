@@ -1466,6 +1466,7 @@ async def test_agent_permissions_are_written_atomically_with_the_registration(op
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
     client.db.litellm_agentstable.create = AsyncMock(return_value=existing)
     client.db.litellm_agentstable.update = AsyncMock(return_value=existing)
+    client.db.query_raw = AsyncMock(return_value=[])
     client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
         return_value=(
             LiteLLM_ObjectPermissionTable(object_permission_id="permissions", models=["prior"], mcp_servers=["slack"])
