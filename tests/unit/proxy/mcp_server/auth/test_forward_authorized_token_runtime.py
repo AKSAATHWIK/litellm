@@ -11,6 +11,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.proxy.mcp_server.mcp_server_manager import (
     is_forward_authorized_token_server,
+    should_strip_caller_authorization,
 )
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -262,6 +263,41 @@ class TestForwardAuthorizedTokenAdmission:
 
 
 class TestShouldStripCallerAuthorization:
+    def test_forwards_verified_jwt_when_flag_enabled(self) -> None:
+        server = _make_server(forward_authorized_token=True)
+        auth = UserAPIKeyAuth(user_id="agent-1").model_copy(
+            update={
+                "mcp_forwards_caller_authorization": True,
+                "mcp_authorized_forward_server_ids": (server.server_id,),
+            }
+        )
+        assert (
+            should_strip_caller_authorization(
+                server,
+                {"authorization": "Bearer fake.jwt.token"},
+                auth,
+            )
+            is False
+        )
+
+    def test_strips_for_unverified_server_even_with_extra_headers_authorization(self) -> None:
+        server = _make_server(forward_authorized_token=True)
+        server.extra_headers = ["Authorization"]
+        auth = UserAPIKeyAuth(user_id="agent-1").model_copy(
+            update={
+                "mcp_forwards_caller_authorization": True,
+                "mcp_authorized_forward_server_ids": ("other-server",),
+            }
+        )
+        assert (
+            should_strip_caller_authorization(
+                server,
+                {"authorization": "Bearer fake.jwt.token"},
+                auth,
+            )
+            is True
+        )
+
     @pytest.mark.asyncio
     async def test_custom_auth_denial_blocks_single_token_admission(self) -> None:
         server = _make_server(accepted_audiences=["api://att-billing-mcp"])
@@ -290,6 +326,142 @@ class TestShouldStripCallerAuthorization:
                 )
 
         assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("forward_authorized_token", "admission", "caller_headers", "expected_upstream_authorization"),
+        [
+            pytest.param(True, "forward", {}, "Bearer fake.jwt.token", id="forward-admitted"),
+            pytest.param(
+                True,
+                "forward",
+                {"x-mcp-billing-authorization": "Bearer wrong.aud.jwt"},
+                "Bearer fake.jwt.token",
+                id="forward-admitted-per-server-jwt-ignored",
+            ),
+            pytest.param(
+                True,
+                "forward",
+                {"x-mcp-billing-authorization": "Bearer sk-smuggled"},
+                "Bearer fake.jwt.token",
+                id="forward-admitted-per-server-sk-key-ignored",
+            ),
+            pytest.param(
+                True,
+                "forward",
+                {"x-mcp-auth": "Bearer wrong.aud.jwt"},
+                "Bearer fake.jwt.token",
+                id="forward-admitted-x-mcp-auth-ignored",
+            ),
+            pytest.param(
+                True,
+                "none",
+                {"x-litellm-api-key": "sk-litellm-1234", "x-mcp-billing-authorization": "Bearer upstream.token"},
+                "Bearer upstream.token",
+                id="two-header-on-forward-server-as-base",
+            ),
+            pytest.param(
+                False,
+                "none",
+                {"x-mcp-billing-authorization": "Bearer upstream.token"},
+                "Bearer upstream.token",
+                id="plain-oauth-delegate-as-base",
+            ),
+            pytest.param(
+                True,
+                "bridge",
+                {"x-mcp-billing-authorization": "Bearer bridged.upstream.token"},
+                "Bearer bridged.upstream.token",
+                id="bridge-admitted-forward-server-keeps-bridged-token",
+            ),
+        ],
+    )
+    async def test_multi_server_listing_upstream_authorization(
+        self,
+        forward_authorized_token: bool,
+        admission: str,
+        caller_headers: dict[str, str],
+        expected_upstream_authorization: str,
+    ) -> None:
+        from starlette.datastructures import Headers
+
+        from litellm.proxy.mcp_server.operations import _prepare_mcp_server_headers
+        from litellm.proxy.mcp_server.outbound_credentials import UpstreamCredentialProvider
+        from litellm.proxy.mcp_server.upstream import prepare_upstream_client
+
+        s1 = _make_server(
+            server_id="srv-1", forward_authorized_token=forward_authorized_token, accepted_audiences=["api://shared"]
+        )
+        s2 = _make_server(server_id="srv-2", name="crm", accepted_audiences=["api://shared"])
+        jwt_hdr = "Bearer fake.jwt.token"
+        auth = UserAPIKeyAuth(user_id="agent-1").model_copy(
+            update={
+                "mcp_forwards_caller_authorization": admission == "forward",
+                "mcp_authorized_forward_server_ids": {"forward": ("srv-1", "srv-2"), "bridge": ("srv-1",)}.get(
+                    admission, ()
+                ),
+            }
+        )
+        raw_headers = {"authorization": jwt_hdr, **caller_headers}
+        server_auth, extra_headers = _prepare_mcp_server_headers(
+            server=s1,
+            mcp_auth_header=MCPRequestHandler.get_mcp_auth_header_from_headers(Headers(raw_headers)),
+            mcp_server_auth_headers=MCPRequestHandler.get_mcp_server_auth_headers_from_headers(Headers(raw_headers)),
+            oauth2_headers={"Authorization": jwt_hdr},
+            raw_headers=raw_headers,
+            user_api_key_auth=auth,
+            scope_servers=(s1, s2),
+        )
+        client = await prepare_upstream_client(
+            s1,
+            provider=UpstreamCredentialProvider(),
+            root_path="/mcp",
+            mcp_auth_header=server_auth,
+            extra_headers=extra_headers,
+            user_api_key_auth=auth,
+            protocol_version="auto",
+        )
+        upstream_request = await client.prepare_request_auth()
+        assert upstream_request.headers.get("authorization") == expected_upstream_authorization
+
+    def test_never_forwards_virtual_key_even_if_flag_and_marker_set(self) -> None:
+        server = _make_server(forward_authorized_token=True)
+        auth = UserAPIKeyAuth(user_id="user-1").model_copy(update={"mcp_forwards_caller_authorization": True})
+        assert (
+            should_strip_caller_authorization(
+                server,
+                {"authorization": "Bearer sk-test-fake-key"},
+                auth,
+            )
+            is True
+        )
+
+    def test_strips_single_header_when_flag_disabled(self) -> None:
+        server = _make_server(forward_authorized_token=False)
+        auth = UserAPIKeyAuth(user_id="agent-1")
+        assert (
+            should_strip_caller_authorization(
+                server,
+                {"authorization": "Bearer fake.jwt.token"},
+                auth,
+            )
+            is True
+        )
+
+    def test_preserves_two_header_oauth_delegate_forwarding(self) -> None:
+        server = _make_server(forward_authorized_token=False)
+        auth = UserAPIKeyAuth(api_key="sk-litellm-1234", user_id="user-1")
+        assert (
+            should_strip_caller_authorization(
+                server,
+                {
+                    "x-litellm-api-key": "Bearer sk-litellm-1234",
+                    "authorization": "Bearer upstream-oauth-token",
+                },
+                auth,
+            )
+            is False
+        )
 
 
 class TestRestEndpointsForwardAuthorizedToken:
@@ -553,6 +725,26 @@ class TestRestEndpointsForwardAuthorizedToken:
             )
         assert exc_info.value.status_code == 403
 
+    def test_legacy_delegate_preserves_sk_prefixed_upstream_token(self) -> None:
+        legacy_server = MCPServer(
+            server_id="legacy-1",
+            name="legacy",
+            url="https://legacy.example/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+            delegate_auth_to_upstream=True,
+        )
+        auth = UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
+        assert (
+            should_strip_caller_authorization(
+                mcp_server=legacy_server,
+                raw_headers={"authorization": "Bearer sk-upstream-third-party"},
+                user_api_key_auth=auth,
+            )
+            is False
+        )
+
     @pytest.mark.asyncio
     async def test_jwt_plain_denial_exception_returns_401(self) -> None:
         server: Final = _make_server(forward_authorized_token=True, accepted_audiences=["api://att-hr-mcp"])
@@ -583,6 +775,47 @@ class TestRestEndpointsForwardAuthorizedToken:
             )
         assert exc_info.value.status_code == 401
         assert "Audience doesn't match" in str(exc_info.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_preemptive_401_skipped_only_when_authorized_for_server(self) -> None:
+        from litellm.proxy.mcp_server import server as mcp_server_module
+
+        server: Final = _make_server(forward_authorized_token=True, accepted_audiences=["api://att-billing-mcp"])
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/billing",
+            "headers": [(b"authorization", b"Bearer fake.jwt.token"), (b"host", b"proxy.local")],
+        }
+        admitted: Final = UserAPIKeyAuth().model_copy(
+            update={
+                "mcp_forwards_caller_authorization": True,
+                "mcp_authorized_forward_server_ids": (server.server_id,),
+            }
+        )
+        not_admitted: Final = UserAPIKeyAuth()
+        with patch(
+            "litellm.proxy.mcp_server.operations.global_mcp_server_manager.get_mcp_server_by_name",
+            return_value=server,
+        ):
+            await mcp_server_module._raise_preemptive_401_for_unauthenticated_servers(
+                scope=scope,
+                mcp_servers=["billing"],
+                oauth2_headers={"authorization": "Bearer fake.jwt.token"},
+                mcp_server_auth_headers=None,
+                user_api_key_auth=admitted,
+                client_ip="127.0.0.1",
+            )
+            with pytest.raises(HTTPException) as exc_info:
+                await mcp_server_module._raise_preemptive_401_for_unauthenticated_servers(
+                    scope=scope,
+                    mcp_servers=["billing"],
+                    oauth2_headers={"authorization": "Bearer fake.jwt.token"},
+                    mcp_server_auth_headers=None,
+                    user_api_key_auth=not_admitted,
+                    client_ip="127.0.0.1",
+                )
+        assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
     async def test_mixed_targets_enforce_inherited_audience_for_unset_server(self) -> None:

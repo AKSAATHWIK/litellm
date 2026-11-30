@@ -59,6 +59,8 @@ def take_forwarded_authorization(
 
 def passthrough_token_from_mcp_auth_header(
     mcp_auth_header: str | dict[str, str] | None,
+    server: MCPServer,
+    user_api_key_auth: UserAPIKeyAuth | None,
 ) -> str | None:
     """The caller's per-server upstream credential for a passthrough-mode server, or None.
 
@@ -66,7 +68,14 @@ def passthrough_token_from_mcp_auth_header(
     global ``x-mcp-auth`` fallback. Per-server headers are the multi-server shape: they bind one
     token to one server, so an aggregate scope with several passthrough-mode servers never replays
     a single credential across upstreams. The value is forwarded verbatim, so it must be the full
-    header value (e.g. ``Bearer <upstream-token>``)."""
+    header value (e.g. ``Bearer <upstream-token>``). None for a server admitted via
+    forward_authorized_token: only the bearer admission verified goes upstream."""
+    if (
+        user_api_key_auth is not None
+        and user_api_key_auth.mcp_forwards_caller_authorization
+        and server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+    ):
+        return None
     if isinstance(mcp_auth_header, str):
         return mcp_auth_header or None
     if isinstance(mcp_auth_header, dict):
@@ -247,7 +256,7 @@ async def prepare_upstream_client(
             else (subject_token, extra_headers)
         )
         per_server_token: Final = (
-            passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            passthrough_token_from_mcp_auth_header(mcp_auth_header, server, user_api_key_auth)
             if isinstance(spec.config, PassthroughConfig)
             else None
         )

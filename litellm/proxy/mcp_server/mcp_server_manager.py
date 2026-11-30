@@ -1251,12 +1251,16 @@ def should_strip_caller_authorization(
     - **Every other mode**: forward. The caller's ``Authorization`` only reaches
       the upstream because the admin listed it in ``extra_headers``.
     """
-    if (
-        user_api_key_auth is not None
-        and user_api_key_auth.mcp_forwards_caller_authorization
-        and is_legacy_upstream_delegate(mcp_server)
-    ):
-        return False
+    if user_api_key_auth is not None and user_api_key_auth.mcp_forwards_caller_authorization:
+        if is_legacy_upstream_delegate(mcp_server):
+            return False
+        if (
+            is_forward_authorized_token_server(mcp_server)
+            and mcp_server.server_id in user_api_key_auth.mcp_authorized_forward_server_ids
+        ):
+            # Defense in depth: never forward a LiteLLM virtual key (sk-...) upstream.
+            auth_header: Final = _raw_header_value(raw_headers, "authorization")
+            return bool(auth_header and strip_auth_scheme(auth_header, "Bearer").startswith(LITELLM_VIRTUAL_KEY_PREFIX))
     if _authorization_is_admission_jwt(raw_headers, user_api_key_auth):
         return True
     if mcp_server.auth_type == MCPAuth.oauth2_token_exchange:
@@ -1310,7 +1314,7 @@ LITELLM_VIRTUAL_KEY_PREFIX: Final = "sk-"
 
 
 def _raw_header_value(raw_headers: Mapping[str, str] | None, name: str) -> str | None:
-    return next((v for k, v in (raw_headers or {}).items() if isinstance(k, str) and k.lower() == name), None)
+    return next((v for k, v in (raw_headers or {}).items() if k.lower() == name), None)
 
 
 def _has_explicit_litellm_admission_header(raw_headers: Mapping[str, str] | None) -> bool:
@@ -7401,7 +7405,9 @@ class MCPServerManager:
             )
         elif isinstance(spec.config, PassthroughConfig):
             inbound_token, forwarded_headers = take_forwarded_authorization(forwarded_headers)
-            per_server_token: Final = passthrough_token_from_mcp_auth_header(mcp_auth_header)
+            per_server_token: Final = passthrough_token_from_mcp_auth_header(
+                mcp_auth_header, mcp_server, user_api_key_auth
+            )
             subject_token = per_server_token if per_server_token is not None else inbound_token
 
         resolved_auth, forwarded_headers = await resolve_upstream_auth(
