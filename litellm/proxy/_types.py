@@ -1420,6 +1420,60 @@ def _per_server_oauth_discovery_error() -> ValueError:
     )
 
 
+def _forward_authorized_token_error(auth_type: object) -> ValueError:
+    return ValueError(f"forward_authorized_token is only supported for auth_type oauth_delegate (got {auth_type!r}).")
+
+
+def is_forward_authorized_token_eligible(auth_type: object) -> bool:
+    return auth_type == MCPAuth.oauth_delegate
+
+
+def token_claim_fields_error(
+    auth_type: object, forward_authorized_token: object, accepted_audiences: object, required_scopes: object
+) -> str | None:
+    """Audiences and scopes are only checked on true_passthrough and forwarding oauth_delegate servers."""
+    if not (accepted_audiences or required_scopes) or auth_type == MCPAuth.true_passthrough:
+        return None
+    if is_forward_authorized_token_eligible(auth_type) and forward_authorized_token:
+        return None
+    return (
+        "accepted_audiences and required_scopes are only supported for auth_type true_passthrough, or "
+        f"oauth_delegate with forward_authorized_token enabled (got auth_type {getattr(auth_type, 'value', auth_type)!r}, "
+        f"forward_authorized_token {bool(forward_authorized_token)})."
+    )
+
+
+_NON_EMPTY_STR_LIST_ADAPTER: Final = TypeAdapter(list[str])
+
+
+def _normalize_forward_authorized_token_fields(values: object, require_auth_type: bool) -> object:
+    """Partial updates may omit auth_type; the update endpoint validates against the stored row."""
+    if not isinstance(values, Mapping):
+        return values
+    mapping: Final[dict[object, object]] = dict(values)  # mutable-ok: shallow copy to normalize input fields
+    for list_field in ("accepted_audiences", "required_scopes"):
+        raw_list: Final[object] = mapping.get(list_field)
+        if raw_list is None:
+            continue
+        try:
+            validated_items: Final = _NON_EMPTY_STR_LIST_ADAPTER.validate_python(raw_list, strict=True)
+        except ValidationError as exc:
+            raise ValueError(f"{list_field} must be a list of non-empty strings.") from exc
+        cleaned: Final = [item.strip() for item in validated_items]
+        if any(not item for item in cleaned):
+            raise ValueError(f"{list_field} must be a list of non-empty strings.")
+        mapping[list_field] = cleaned
+    raw_scopes_field: Final[object] = mapping.get("scopes_jwt_field")
+    if isinstance(raw_scopes_field, str):
+        mapping["scopes_jwt_field"] = raw_scopes_field.strip() or "scp"
+    if not mapping.get("forward_authorized_token"):
+        return mapping
+    auth_type: Final[object] = mapping.get("auth_type")
+    if is_forward_authorized_token_eligible(auth_type) or (not require_auth_type and "auth_type" not in mapping):
+        return mapping
+    raise _forward_authorized_token_error(auth_type)
+
+
 def is_per_server_oauth_discovery_eligible(
     auth_type: object, oauth2_flow: object, delegate_auth_to_upstream: object
 ) -> bool:
@@ -1507,6 +1561,10 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
+    accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
@@ -1574,6 +1632,20 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=True)
         return values
 
+    @model_validator(mode="before")
+    @classmethod
+    def validate_forward_authorized_token_auth_type(cls, values: object) -> object:
+        return _normalize_forward_authorized_token_fields(values, require_auth_type=True)
+
+    @model_validator(mode="after")
+    def validate_token_claim_fields(self) -> "NewMCPServerRequest":
+        error: Final = token_claim_fields_error(
+            self.auth_type, self.forward_authorized_token, self.accepted_audiences, self.required_scopes
+        )
+        if error:
+            raise ValueError(error)
+        return self
+
 
 class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     server_id: str
@@ -1624,6 +1696,10 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    forward_authorized_token: bool = False
+    accepted_audiences: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    required_scopes: list[str] | None = None  # mutable-ok: Pydantic JSON list field
+    scopes_jwt_field: str = "scp"
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
@@ -1672,6 +1748,11 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     def validate_per_server_oauth_discovery_auth_type(cls, values: object) -> object:
         _reject_unsupported_per_server_oauth_discovery(values, require_auth_type=False)
         return values
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_forward_authorized_token_auth_type(cls, values: object) -> object:
+        return _normalize_forward_authorized_token_fields(values, require_auth_type=False)
 
 
 from litellm.models.mcp_server import (  # noqa: E402
