@@ -3928,6 +3928,19 @@ class MCPServerManager:
         resource_server_ids: Final = user_api_key_auth.mcp_session_resource_server_ids
         return None if resource_server_ids is None else frozenset(resource_server_ids)
 
+    def _forward_server_allowed(self, user_api_key_auth: UserAPIKeyAuth | None, server_id: str) -> bool:
+        if user_api_key_auth is None:
+            return True
+        authorized: Final = user_api_key_auth.mcp_authorized_forward_server_ids
+        if user_api_key_auth.mcp_forwards_caller_authorization and authorized:
+            return server_id in authorized
+        server: Final = self.get_registry().get(server_id)
+        return server_id in authorized or not (
+            user_api_key_auth.mcp_requires_forward_authorization
+            and server is not None
+            and is_forward_authorized_token_server(server)
+        )
+
     async def get_allowed_mcp_servers(
         self,
         user_api_key_auth: UserAPIKeyAuth | None = None,
@@ -3945,7 +3958,12 @@ class MCPServerManager:
         """
         if managed_agent_policy(user_api_key_auth) is not None:
             managed: Final = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth)
-            return managed if access is None else [server for server in managed if server in access.server_ids]
+            return [
+                server
+                for server in managed
+                if (access is None or server in access.server_ids)
+                and self._forward_server_allowed(user_api_key_auth, server)
+            ]
 
         from litellm.proxy.proxy_server import general_settings as proxy_general_settings
 
@@ -4041,7 +4059,11 @@ class MCPServerManager:
             if len(combined_servers) == 0:
                 verbose_logger.debug("No allowed MCP Servers found for user api key auth.")
             scope = MCPServerManager._admitted_session_resource_scope(user_api_key_auth)
-            return [server_id for server_id in combined_servers if scope is None or server_id in scope]
+            return [
+                server_id
+                for server_id in combined_servers
+                if (scope is None or server_id in scope) and self._forward_server_allowed(user_api_key_auth, server_id)
+            ]
         except Exception:  # noqa: BLE001
             verbose_logger.exception(
                 "Failed to get allowed MCP servers; team-level object_permission "
@@ -4051,7 +4073,9 @@ class MCPServerManager:
             return [
                 server_id
                 for server_id in dict.fromkeys(allow_all_server_ids + submitted_server_ids)
-                if not explicit_grants_only and (scope is None or server_id in scope)
+                if not explicit_grants_only
+                and (scope is None or server_id in scope)
+                and self._forward_server_allowed(user_api_key_auth, server_id)
             ]
 
     @with_service_target(MCP_SERVERS_TARGET)
