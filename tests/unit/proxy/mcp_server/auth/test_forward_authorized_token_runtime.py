@@ -465,6 +465,95 @@ class TestShouldStripCallerAuthorization:
 
 
 class TestRestEndpointsForwardAuthorizedToken:
+    def test_extract_mcp_headers_preserves_authorization_when_forwarding_marked(self) -> None:
+        from litellm.proxy.mcp_server.rest_endpoints import _extract_mcp_headers_from_request
+
+        jwt_token = "fake.jwt.token"
+        request = _make_request(
+            path="/mcp-rest/tools/call",
+            headers={"Authorization": f"Bearer {jwt_token}"},
+        )
+        auth = UserAPIKeyAuth(user_id="agent-1").model_copy(update={"mcp_forwards_caller_authorization": True})
+        _, _, raw_headers, oauth2_headers = _extract_mcp_headers_from_request(request, auth)
+        assert oauth2_headers == {"Authorization": f"Bearer {jwt_token}"}
+        assert raw_headers["authorization"] == f"Bearer {jwt_token}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "query_string", "body"),
+        [
+            ("POST", "/mcp-rest/tools/call", b"", b'{"server_id": "billing", "name": "get_invoice", "arguments": {}}'),
+            ("GET", "/mcp-rest/tools/list", b"server_id=billing", b""),
+            ("GET", "/mcp-rest/tools/list", b"mcp_server_name=billing", b""),
+        ],
+    )
+    async def test_rest_call_tool_auth_routes_single_token_to_forward_authorized_bearer(
+        self, method: str, path: str, query_string: bytes, body: bytes
+    ) -> None:
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+        from litellm.proxy.mcp_server.rest_endpoints import _rest_call_tool_auth
+
+        server: Final = _make_server(
+            server_id="srv-billing",
+            name="billing",
+            accepted_audiences=["api://att-billing-mcp"],
+        )
+        jwt_token: Final = "fake.jwt.token"
+        request: Final = _make_request(
+            path=path,
+            headers={"Authorization": f"Bearer {jwt_token}"},
+            body=body,
+            method=method,
+            query_string=query_string,
+        )
+        fake_auth: Final = UserAPIKeyAuth(
+            user_id="agent-1",
+            jwt_claims={"sub": "agent-1", "aud": "api://att-billing-mcp"},
+        )
+        fake_result: Final = {"jwt_claims": {"sub": "agent-1", "aud": "api://att-billing-mcp"}}
+        captured_audiences: Final[list[list[str] | None]] = []
+
+        async def _fake_authorize(
+            _settings: object,
+            _token: str,
+            _route: str,
+            _method: str,
+            *,
+            headers: object = None,
+            provisioning: bool = False,
+            audience: list[str] | None = None,
+        ) -> dict[str, object]:
+            del headers, provisioning
+            captured_audiences.append(audience)
+            return fake_result
+
+        prev_registry: Final = dict(global_mcp_server_manager.registry)
+        global_mcp_server_manager.registry = {server.server_id: server}
+        try:
+            with (
+                patch("litellm.proxy.auth.jwt.authorize", new=_fake_authorize),
+                patch("litellm.proxy.auth.jwt.auth_from_result", return_value=fake_auth),
+                patch("litellm.proxy.auth.core.proxy_settings", return_value=object()),
+                patch("litellm.proxy.proxy_server.user_custom_auth", None),
+                patch("litellm.proxy.proxy_server.general_settings", {}),
+            ):
+                admitted: Final = await _rest_call_tool_auth(
+                    request=request,
+                    api_key=f"Bearer {jwt_token}",
+                    azure_api_key=None,
+                    anthropic_api_key=None,
+                    google_ai_studio_api_key=None,
+                    azure_apim_key=None,
+                    custom_litellm_key=None,
+                )
+        finally:
+            global_mcp_server_manager.registry = prev_registry
+
+        assert captured_audiences == [["api://att-billing-mcp"]]
+        assert admitted.user_id == "agent-1"
+        assert admitted.mcp_forwards_caller_authorization is True
+        assert admitted.mcp_authorized_forward_server_ids == ("srv-billing",)
+
     @pytest.mark.asyncio
     async def test_custom_auth_proxy_exception_preserves_status_and_headers(self) -> None:
         from litellm.proxy._types import ProxyException

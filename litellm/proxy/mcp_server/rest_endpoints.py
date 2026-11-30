@@ -12,7 +12,7 @@ from uuid import uuid4
 import anyio
 import httpx
 import httpx2
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security, status
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import Headers
 from typing_extensions import Never, ReadOnly
@@ -32,7 +32,15 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import (
+    anthropic_api_key_header,
+    api_key_header,
+    azure_api_key_header,
+    azure_apim_header,
+    custom_litellm_key_header,
+    google_ai_studio_api_key_header,
+    user_api_key_auth,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
@@ -622,10 +630,14 @@ if MCP_AVAILABLE:
         custom_key_header_name: Final = OPTIONAL_STRING_ADAPTER.validate_python(
             general_settings.get("litellm_key_header_name")
         )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            user_api_key_dict,
-            custom_key_header_name=custom_key_header_name,
+        admitted_credential: Final = (
+            None
+            if user_api_key_dict.mcp_forwards_caller_authorization
+            else MCPRequestHandler.caller_admission_credential(
+                headers,
+                user_api_key_dict,
+                custom_key_header_name=custom_key_header_name,
+            )
         )
         oauth2_headers_from_request: Final = MCPRequestHandler.get_oauth2_headers_from_headers(headers)
         (
@@ -1012,7 +1024,82 @@ if MCP_AVAILABLE:
             )
         return await apply_toolset_scope(user_api_key_dict, toolset.toolset_id)
 
-    @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
+    async def _rest_call_tool_auth(
+        request: Request,
+        api_key: str = Security(api_key_header),
+        azure_api_key: str | None = Security(azure_api_key_header),
+        anthropic_api_key: str | None = Security(anthropic_api_key_header),
+        google_ai_studio_api_key: str | None = Security(google_ai_studio_api_key_header),
+        azure_apim_key: str | None = Security(azure_apim_header),
+        custom_litellm_key: str | None = Security(custom_litellm_key_header),
+    ) -> UserAPIKeyAuth:
+        from litellm.proxy import proxy_server as proxy_server_module
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+            OPTIONAL_STRING_ADAPTER,
+            MCPRequestHandler,
+        )
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            is_forward_authorized_token_server,
+            require_forward_authorization,
+        )
+
+        mapping_adapter: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
+        raw_general_settings: Final[object] = getattr(proxy_server_module, "general_settings", None)
+        general_settings_map: Final[Mapping[object, object]] = (
+            mapping_adapter.validate_python(raw_general_settings) if isinstance(raw_general_settings, Mapping) else {}
+        )
+        custom_key_header_name: Final = OPTIONAL_STRING_ADAPTER.validate_python(
+            general_settings_map.get("litellm_key_header_name")
+        )
+        has_explicit_key: Final = bool(
+            request.headers.get(MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY)
+            or (custom_key_header_name and request.headers.get(custom_key_header_name))
+            or custom_litellm_key
+        )
+        oauth2_headers: Final = MCPRequestHandler.get_oauth2_headers_from_headers(request.headers)
+        if not has_explicit_key and oauth2_headers:
+            body: Mapping[object, object] | None = None  # rebind-ok: fallback to None on malformed JSON
+            try:
+                body = mapping_adapter.validate_python(  # rebind-ok: fallback to None on malformed JSON
+                    await request.json()
+                )
+            except Exception as exc:  # noqa: BLE001  # malformed JSON falls through to normal handler validation
+                verbose_logger.debug("Ignoring non-JSON body during MCP REST auth pre-check: %s", exc)
+            server_id: Final[object] = (
+                body.get("server_id")
+                if body is not None
+                else request.query_params.get("server_id") or request.query_params.get("mcp_server_name")
+            )
+            if isinstance(server_id, str) and server_id:
+                client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
+                server: Final = global_mcp_server_manager.get_mcp_server_by_id(
+                    server_id, client_ip=client_ip
+                ) or global_mcp_server_manager.get_mcp_server_by_name(server_id, client_ip=client_ip)
+                if server is not None and is_forward_authorized_token_server(server):
+                    from litellm.proxy.auth.auth_utils import (
+                        get_request_route,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+                    )
+
+                    forwarded: Final = await MCPRequestHandler.admit_forward_authorized_token_bearer(
+                        authorization_value=oauth2_headers["Authorization"],
+                        litellm_api_key=oauth2_headers["Authorization"],
+                        targets=(server,),
+                        request=request,
+                        route=get_request_route(request),
+                    )
+                    return require_forward_authorization(forwarded)
+        admitted: Final = await user_api_key_auth(
+            request=request,
+            api_key=api_key,
+            azure_api_key_header=azure_api_key,
+            anthropic_api_key_header=anthropic_api_key,
+            google_ai_studio_api_key_header=google_ai_studio_api_key,
+            azure_apim_header=azure_apim_key,
+            custom_litellm_key_header=custom_litellm_key,
+        )
+        return admitted if has_explicit_key else require_forward_authorization(admitted)
+
+    @router.get("/tools/list", dependencies=[Depends(_rest_call_tool_auth)])
     @catalog_operation(global_manager)
     async def list_tool_rest_api(
         request: Request,
@@ -1027,7 +1114,7 @@ if MCP_AVAILABLE:
                 "settings UI can configure the allowlist. Ignored for non-admins."
             ),
         ),
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        user_api_key_dict: UserAPIKeyAuth = Depends(_rest_call_tool_auth),
     ) -> dict[str, object]:
         """
         List all available tools with information about the server they belong to.
@@ -1328,11 +1415,11 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
-    @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)])
+    @router.post("/tools/call")
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
         request: Request,
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        user_api_key_dict: UserAPIKeyAuth = Depends(_rest_call_tool_auth),
     ):
         """
         REST API to call a specific MCP tool with the provided arguments
