@@ -48,4 +48,18 @@ describe("PassthroughAuthorizeSection credential-class-aware copy", () => {
     );
     expect(screen.getByText(/registered for the previous upstream/)).toBeInTheDocument();
   });
+
+  it.each([
+    ["oauth_delegate", false, false],
+    ["oauth_delegate", true, true],
+    ["true_passthrough", false, true],
+  ])("offers audience and scope inputs for %s with forward %s: %s", (authType, forward, offered) => {
+    render(
+      <McpFormHarness defaultValues={{ forward_authorized_token: forward }}>
+        <PassthroughAuthorizeSection authType={authType} oauthFlow={noopFlow} />
+      </McpFormHarness>,
+    );
+    expect(screen.queryByText("Accepted JWT Audiences") !== null).toBe(offered);
+    expect(screen.queryByText("Required JWT Scopes") !== null).toBe(offered);
+  });
 });

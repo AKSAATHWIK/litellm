@@ -377,7 +377,17 @@ describe("edit root: exact mounted set per auth configuration", () => {
     expectEditSets(
       { transport: "http", auth_type: "true_passthrough" },
       {
-        root: [...ALWAYS, "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [
+          ...ALWAYS,
+          "url",
+          "auth_type",
+          "dcr_bridge",
+          "accepted_audiences",
+          "required_scopes",
+          "scopes_jwt_field",
+          "env_vars",
+          ...PERMS,
+        ],
         credentials: ["client_id", "client_secret"],
       },
     );
@@ -462,11 +472,16 @@ describe("create root: exact mounted set per configuration", () => {
     );
   });
 
-  it("http + oauth_delegate mounts dcr_bridge and the declared app", () => {
+  it("http + oauth_delegate mounts dcr_bridge, forward_authorized_token fields, and the declared app", () => {
+    const root = [...ALWAYS, "source_url", "url", "auth_type", "dcr_bridge", "forward_authorized_token"];
     expectCreateSets(
       { transport: "http", auth_type: "oauth_delegate" },
+      { root: [...root, "env_vars", ...PERMS], credentials: ["client_id", "client_secret"] },
+    );
+    expectCreateSets(
+      { transport: "http", auth_type: "oauth_delegate", forward_authorized_token: true },
       {
-        root: [...ALWAYS, "source_url", "url", "auth_type", "dcr_bridge", "env_vars", ...PERMS],
+        root: [...root, "accepted_audiences", "required_scopes", "scopes_jwt_field", "env_vars", ...PERMS],
         credentials: ["client_id", "client_secret"],
       },
     );

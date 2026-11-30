@@ -71,6 +71,10 @@ export const mcpAuthTypeItems = (t: TFunction): { value: string; label: string }
 export const isClientForwardedTokenMode = (authType?: string | null): boolean =>
   authType === AUTH_TYPE.TRUE_PASSTHROUGH || authType === AUTH_TYPE.OAUTH_DELEGATE;
 
+// Mirrors the backend token_claim_fields_error: only these servers check accepted_audiences / required_scopes.
+export const areTokenClaimChecksEnforced = (authType: unknown, forwardAuthorizedToken: unknown): boolean =>
+  authType === AUTH_TYPE.TRUE_PASSTHROUGH || (authType === AUTH_TYPE.OAUTH_DELEGATE && forwardAuthorizedToken === true);
+
 /**
  * Whether the gateway acquires the OAuth client itself during /authorize (so the browser must NOT
  * pre-register one). This MUST mirror the backend `resolve_ephemeral_dcr_client` mint condition
@@ -469,6 +473,10 @@ export interface MCPServer {
   delegate_auth_to_upstream?: boolean;
   oauth_passthrough?: boolean;
   dcr_bridge?: boolean | null;
+  forward_authorized_token?: boolean;
+  accepted_audiences?: string[] | null;
+  required_scopes?: string[] | null;
+  scopes_jwt_field?: string | null;
   max_concurrent_requests?: number | null;
   rpm?: number | null;
   /** Redacted to null in server responses; present when constructing a server locally. */
