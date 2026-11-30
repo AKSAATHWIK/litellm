@@ -6566,7 +6566,9 @@ class TestMCPDcrBridgeDelegateAdmission:
     _MASTER_KEY = "sk-bridge-master-key-for-envelope-derivation"
 
     @staticmethod
-    def _bridge_delegate_server(server_name="bridge_delegate_server", dcr_bridge=True, alias=None):
+    def _bridge_delegate_server(
+        server_name="bridge_delegate_server", dcr_bridge=True, alias=None, forward_authorized_token=False
+    ):
         from litellm.types.mcp import MCPAuth
         from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -6578,6 +6580,7 @@ class TestMCPDcrBridgeDelegateAdmission:
             transport="http",
             auth_type=MCPAuth.oauth_delegate,
             dcr_bridge=dcr_bridge,
+            forward_authorized_token=forward_authorized_token,
         )
 
     _KEY_HASH = "hashed-litellm-key-abc123"
@@ -6833,7 +6836,8 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert exc_info.value.status_code == 401
         mock_auth.assert_awaited_once()
 
-    async def test_valid_envelope_reloads_live_key_and_admits_its_authorization_context(self):
+    @pytest.mark.parametrize("forward_authorized_token", [False, True])
+    async def test_valid_envelope_reloads_live_key_and_admits_its_authorization_context(self, forward_authorized_token):
         """A valid envelope admits under the LIVE key record the sealed key_hash references, not a
         blank identity: the reload is keyed by that exact hash, and the admitted auth carries the
         key's current team/org/object-permission (the MCP tool/server restrictions the finding was
@@ -6855,7 +6859,9 @@ class TestMCPDcrBridgeDelegateAdmission:
             patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
             self._patch_key_reload(return_value=self._reloaded_key()) as get_key_object,
         ):
-            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server(
+                forward_authorized_token=forward_authorized_token
+            )
             (
                 auth_result,
                 _mcp_auth_header,

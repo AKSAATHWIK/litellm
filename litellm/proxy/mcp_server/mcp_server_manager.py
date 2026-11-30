@@ -1669,6 +1669,18 @@ async def _materialize_auth_headers(auth: httpx2.Auth | None) -> dict[str, str] 
     return {header_name: header_value} if header_value else None
 
 
+def is_forward_authorized_token_server(server: MCPServer) -> bool:
+    """True for an ``oauth_delegate`` server opted into single-token verified JWT forwarding."""
+    return server.is_oauth_delegate and server.forward_authorized_token is True
+
+
+def require_forward_authorization(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """Mark a request no explicit LiteLLM key admitted; unchanged while no forward server is registered."""
+    if not any(map(is_forward_authorized_token_server, global_mcp_server_manager.get_registry().values())):
+        return user_api_key_auth
+    return user_api_key_auth.model_copy(update={"mcp_requires_forward_authorization": True})
+
+
 def is_legacy_upstream_delegate(server: MCPServer) -> bool:
     """True for an interactive ``auth_type=oauth2`` server with ``delegate_auth_to_upstream=true``, whose
     caller ``Authorization`` is the upstream token. The flow is resolved, not read from the column, so an

@@ -108,7 +108,12 @@ async def admitted_user_context(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKey
     except HTTPException as e:
         verbose_logger.warning("MCP dashboard session: admitted-subject reload failed for %s: %s", user_id, e.detail)
         return None
-    return admitted.model_copy(update={"parent_otel_span": user_api_key_auth.parent_otel_span})
+    return admitted.model_copy(
+        update={
+            "parent_otel_span": user_api_key_auth.parent_otel_span,
+            "mcp_requires_forward_authorization": user_api_key_auth.mcp_requires_forward_authorization,
+        }
+    )
 
 
 async def acting_user_auth(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
