@@ -99,6 +99,102 @@ class TestForwardAuthorizedTokenRequestValidation:
         assert req.auth_type is None
 
 
+class TestForwardAuthorizedTokenConfigLoading:
+    @pytest.mark.asyncio
+    async def test_config_loads_oauth_delegate_with_jwt_fields(self) -> None:
+        manager = MCPServerManager()
+        await manager.load_servers_from_config(
+            {
+                "billing": {
+                    "url": "https://billing.example.com/mcp",
+                    "transport": "http",
+                    "auth_type": "oauth_delegate",
+                    "forward_authorized_token": True,
+                    "accepted_audiences": ["api://att-billing-mcp"],
+                    "required_scopes": ["Mcp.Invoke"],
+                    "scopes_jwt_field": "roles",
+                }
+            }
+        )
+        server = manager.get_mcp_server_by_name("billing")
+        assert server is not None
+        assert server.forward_authorized_token is True
+        assert server.accepted_audiences == ["api://att-billing-mcp"]
+        assert server.required_scopes == ["Mcp.Invoke"]
+        assert server.scopes_jwt_field == "roles"
+
+    @pytest.mark.asyncio
+    async def test_config_defaults_when_omitted(self) -> None:
+        manager = MCPServerManager()
+        await manager.load_servers_from_config(
+            {
+                "billing": {
+                    "url": "https://billing.example.com/mcp",
+                    "transport": "http",
+                    "auth_type": "oauth_delegate",
+                }
+            }
+        )
+        server = manager.get_mcp_server_by_name("billing")
+        assert server is not None
+        assert server.forward_authorized_token is False
+        assert server.accepted_audiences is None
+        assert server.required_scopes is None
+        assert server.scopes_jwt_field == "scp"
+
+    @pytest.mark.parametrize(
+        ("extra_config", "expected_error"),
+        [
+            (
+                {"auth_type": "true_passthrough", "forward_authorized_token": True},
+                "forward_authorized_token is only supported for auth_type oauth_delegate",
+            ),
+            (
+                {"auth_type": "oauth_delegate", "forward_authorized_token": "yes"},
+                "forward_authorized_token must be a boolean",
+            ),
+            (
+                {"auth_type": "oauth_delegate", "accepted_audiences": "api://single-str"},
+                "accepted_audiences must be a list of non-empty strings",
+            ),
+            (
+                {"auth_type": "oauth_delegate", "required_scopes": ["Mcp.Invoke", "   "]},
+                "required_scopes must be a list of non-empty strings",
+            ),
+            (
+                {"auth_type": "oauth_delegate", "scopes_jwt_field": "   "},
+                "scopes_jwt_field must be a non-empty string",
+            ),
+            ({"auth_type": "oauth_delegate", "accepted_audiences": ["a"]}, _CLAIMS_ONLY),
+            (
+                {"auth_type": "oauth_delegate", "forward_authorized_token": False, "required_scopes": ["s"]},
+                _CLAIMS_ONLY,
+            ),
+            ({"auth_type": "api_key", "accepted_audiences": ["a"], "required_scopes": ["s"]}, _CLAIMS_ONLY),
+            ({"auth_type": "bearer_token", "required_scopes": ["s"]}, _CLAIMS_ONLY),
+            ({"auth_type": "none", "accepted_audiences": ["a"]}, _CLAIMS_ONLY),
+            ({"accepted_audiences": ["a"], "required_scopes": ["s"]}, _CLAIMS_ONLY),
+            (
+                {"auth_type": "oauth2", "oauth2_flow": "client_credentials", "required_scopes": ["s"]},
+                _CLAIMS_ONLY,
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_config_rejects_invalid_values(self, extra_config: dict[str, object], expected_error: str) -> None:
+        manager = MCPServerManager()
+        with pytest.raises(ValueError, match=expected_error):
+            await manager.load_servers_from_config(
+                {
+                    "billing": {
+                        "url": "https://billing.example.com/mcp",
+                        "transport": "http",
+                        **extra_config,
+                    }
+                }
+            )
+
+
 class TestForwardAuthorizedTokenDbAndRoundTrip:
     def test_prepare_data_normalizes_cleared_lists_and_blank_scopes_field(self) -> None:
         payload = UpdateMCPServerRequest(
