@@ -1958,7 +1958,13 @@ class RustAuth:
     @staticmethod
     def authenticate_jwt(request: _AuthRequest, settings: RustAuthSettings) -> RustAuth: ...
     @staticmethod
-    def authorize_jwt(request: _AuthRequest, settings: RustAuthSettings, *, provisioning: bool) -> RustAuth: ...
+    def authorize_jwt(
+        request: _AuthRequest,
+        settings: RustAuthSettings,
+        *,
+        provisioning: bool,
+        audience: list[str] | None = None,
+    ) -> RustAuth: ...
     @staticmethod
     def resolve_jwt_identity(request: _AuthRequest, settings: RustAuthSettings) -> RustAuth: ...
     @staticmethod

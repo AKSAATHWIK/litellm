@@ -1393,19 +1393,26 @@ impl AuthCall {
     /// `JWTAuthManager.authorize_jwt`: `provisioning` applies the configured user and team upserts
     /// the way `auth_builder` does; the MCP token flows pass none.
     #[staticmethod]
-    #[pyo3(signature = (request, settings, *, provisioning))]
+    #[pyo3(signature = (request, settings, *, provisioning, audience = None))]
     fn authorize_jwt(
         request: RequestFacts,
         settings: &AuthSettings,
         provisioning: bool,
+        audience: Option<Vec<String>>,
     ) -> AuthCall {
         let settings = settings.0.clone();
         let provisioning = provisioning.then(|| Provisioning::from(&settings.jwt));
         call(move |host| async move {
             ended(
-                core::authorize_jwt(&host, &request.request(), &settings, provisioning)
-                    .await
-                    .map(Box::new),
+                core::authorize_jwt(
+                    &host,
+                    &request.request(),
+                    &settings,
+                    provisioning,
+                    audience.as_deref(),
+                )
+                .await
+                .map(Box::new),
                 Ended::Authorized,
             )
         })

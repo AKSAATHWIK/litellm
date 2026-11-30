@@ -124,6 +124,7 @@ async def authorize(
     headers: Mapping[str, str] | None = None,
     model: str | None = None,
     provisioning: bool,
+    audience: Sequence[str] | None = None,
 ) -> JWTAuthBuilderResult:
     """`JWTAuthManager.authorize_jwt`; `provisioning` is what `auth_builder` passes."""
     outcome: Final = await _drive(
@@ -131,6 +132,7 @@ async def authorize(
             core.request(token, route, request_method, headers=headers, model=model),
             settings,
             provisioning=provisioning,
+            audience=None if audience is None else list(audience),
         ),
         token,
         route,
