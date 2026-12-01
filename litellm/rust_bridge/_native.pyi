@@ -1970,7 +1970,9 @@ class RustAuth:
     @staticmethod
     def resolve_jwt_mapping(request: _AuthRequest, settings: RustAuthSettings) -> RustAuth: ...
     @staticmethod
-    def verify_jwt(token: str, now: float, settings: RustAuthSettings) -> RustAuth: ...
+    def verify_jwt(
+        token: str, now: float, settings: RustAuthSettings, *, audience: list[str] | None = None
+    ) -> RustAuth: ...
     @staticmethod
     def verify_jwt_assertion(
         token: str, now: float, settings: RustAuthSettings, *, audience: list[str], required_claims: list[str]

@@ -81,9 +81,19 @@ def _raise_if_denied(outcome: RustAuthOutcome) -> None:
         auth_denial.raise_denial(outcome)
 
 
-async def verify(settings: RustAuthSettings, token: str) -> dict[str, object]:
+async def verify(
+    settings: RustAuthSettings, token: str, *, audience: Sequence[str] | None = None
+) -> dict[str, object]:
     """`auth_jwt`: the verified claims, or the proxy's error for a token it refuses."""
-    outcome: Final = await _drive(RustAuth.verify_jwt(token, time.time(), settings), token)
+    outcome: Final = await _drive(
+        RustAuth.verify_jwt(
+            token,
+            time.time(),
+            settings,
+            audience=list(audience) if audience is not None else None,
+        ),
+        token,
+    )
     _raise_if_denied(outcome)
     verified: Final = outcome.claims
     if verified is None:

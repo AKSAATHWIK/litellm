@@ -21,7 +21,7 @@ pub(crate) use userinfo::{decode, decode_with_audience};
 pub(crate) use verify::tests::test_rs256_token_and_jwks;
 pub use verify::{
     Claims, Expected, ID_JAG_TYP, is_jwt, managed_issuer_is_trusted, presents_claims,
-    unverified_claims, verify, verify_assertion,
+    unverified_claims, verify, verify_assertion, verify_with_audience,
 };
 
 use crate::{

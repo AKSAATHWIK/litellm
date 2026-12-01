@@ -137,7 +137,7 @@ pub async fn verify(
 }
 
 /// `auth_jwt` with an optional per-call audience list overriding the global or issuer audience.
-pub(crate) async fn verify_with_audience(
+pub async fn verify_with_audience(
     host: &impl AuthHost,
     token: &Token,
     settings: &JwtSettings,

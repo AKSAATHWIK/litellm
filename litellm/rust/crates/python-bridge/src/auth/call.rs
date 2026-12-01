@@ -1441,11 +1441,18 @@ impl AuthCall {
     }
 
     #[staticmethod]
-    fn verify_jwt(token: String, now: f64, settings: &AuthSettings) -> AuthCall {
+    #[pyo3(signature = (token, now, settings, *, audience=None))]
+    fn verify_jwt(
+        token: String,
+        now: f64,
+        settings: &AuthSettings,
+        audience: Option<Vec<String>>,
+    ) -> AuthCall {
         let (jwt, token) = (settings.0.jwt.clone(), Token::new(token));
         call(move |host| async move {
             ended(
-                jwt::verify(&host, &token, &jwt, timestamp(now)).await,
+                jwt::verify_with_audience(&host, &token, &jwt, timestamp(now), audience.as_deref())
+                    .await,
                 Ended::Verified,
             )
         })

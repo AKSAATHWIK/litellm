@@ -119,6 +119,12 @@ async def resolve_upstream_auth(
     (authorization_code's browser-OAuth 401, token_exchange's RFC 9728 challenge) or maps any
     other ``CredError`` onto its public HTTP status; it never returns an error as a value.
     """
+    if server.auth_type == MCPAuth.true_passthrough and (server.accepted_audiences or server.required_scopes):
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+            MCPRequestHandler,  # noqa: PLC0415  # lazy proxy import avoids circular dependency
+        )
+
+        await MCPRequestHandler._validate_single_true_passthrough_server(server, raw_credential=subject_token)
     match await resolve_credentials_with_source(provider, to_subject(user_api_key_auth, subject_token), spec):
         case Ok(credential):
             auth: Final = credential.auth
@@ -260,12 +266,13 @@ async def prepare_upstream_client(
             if isinstance(spec.config, PassthroughConfig)
             else None
         )
+        effective_subject_token: Final = per_server_token if per_server_token is not None else inbound_token
         resolved_auth, resolved_headers = await resolve_upstream_auth(
             server=server,
             spec=spec,
             provider=provider,
             root_path=root_path,
-            subject_token=per_server_token if per_server_token is not None else inbound_token,
+            subject_token=effective_subject_token,
             user_api_key_auth=user_api_key_auth,
             extra_headers=forwarded_headers,
         )
