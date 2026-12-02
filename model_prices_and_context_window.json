@@ -128390,20 +128390,24 @@
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true
     },
-    "fal_ai/veed/reframe": {
-        "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of video, derived from the page rate of $0.50 per minute of input video; fal rounds the duration up to the next full minute with a 1 minute minimum, so this rate is exact for whole minutes and undercounts partial minutes by up to $0.49 per request"},
-        "mode": "video_generation",
-        "output_cost_per_second": 0.008333333333333333,
-        "source": "https://fal.ai/models/veed/reframe",
-        "supported_endpoints": [
-            "/v1/videos"
+    "vertex_ai/deepseek-ai/deepseek-v4.1-flash-1017-maas": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "vertex_ai-deepseek_models",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+        "supported_regions": [
+            "global"
         ],
-        "supported_modalities": [
-            "video"
-        ],
-        "supported_output_modalities": [
-            "video"
-        ]
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
