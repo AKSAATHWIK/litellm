@@ -4816,6 +4816,7 @@ dependencies = [
  "litellm-secret-value",
  "litellm-secrets",
  "litellm-tracing",
+ "proptest",
  "reqwest",
  "rstest",
  "serde",
