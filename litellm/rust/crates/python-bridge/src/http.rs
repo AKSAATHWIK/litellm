@@ -1,9 +1,10 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock},
 };
 
+use litellm_core_utils::first_seen::FirstSeen;
 use litellm_env::ProcessEnvironment;
 use litellm_http::{
     Client, ClientVariant, HttpClientConfig, HttpClientPool, HttpSettings, HttpSettingsLayer,
@@ -101,7 +102,7 @@ pub(crate) fn resources() -> &'static litellm_inference::resources::CoreResource
     &RESOURCES
 }
 
-static REPORTED_UNSUPPORTED: LazyLock<Mutex<HashSet<Unsupported>>> = LazyLock::new(Mutex::default);
+static REPORTED_UNSUPPORTED: LazyLock<FirstSeen<Unsupported>> = LazyLock::new(FirstSeen::default);
 
 pub(crate) fn pool() -> &'static HttpClientPool {
     &resources().pool
@@ -220,13 +221,12 @@ pub(crate) fn client_error(error: litellm_http::Error) -> PyErr {
 }
 
 fn take_unreported(
-    reported: &Mutex<HashSet<Unsupported>>,
+    reported: &FirstSeen<Unsupported>,
     unsupported: Vec<Unsupported>,
 ) -> Vec<Unsupported> {
-    let mut reported = reported.lock().unwrap_or_else(PoisonError::into_inner);
     unsupported
         .into_iter()
-        .filter(|unsupported| reported.insert(unsupported.clone()))
+        .filter(|unsupported| reported.first(unsupported.clone()))
         .collect()
 }
 
@@ -485,7 +485,7 @@ user_agent='litellm/9.9.9',
 
     #[test]
     fn unsupported_settings_are_reported_once_per_process() {
-        let reported = Mutex::default();
+        let reported = FirstSeen::default();
         let curve = Unsupported::EcdhCurve("secp521r1".into());
         let level = Unsupported::SecurityLevel("@SECLEVEL=1".into());
         assert_eq!(
