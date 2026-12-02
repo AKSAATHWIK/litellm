@@ -45,6 +45,7 @@ async def deliver_independently(*deliveries: tuple[str, AlertDelivery | None]) -
 
 
 _SEND_LOCK_TTL_SECONDS: Final = 120
+_sending: Final[set[str]] = set()  # mutable-ok: keys this process is sending right now
 
 
 async def already_sent(cache: DualCache, key: str) -> bool:
@@ -59,27 +60,31 @@ async def deliver_once(
     remind_after_seconds: float,
 ) -> None:
     """
-    Send unless `key` was already delivered within `remind_after_seconds`. The sent marker is written only after the
-    send succeeds, so a failed send is retried by the next delivery. While sending, a redis backed lock keeps other
-    pods (and concurrent requests on this pod) from sending the same alert; without one there is no fleet to coordinate.
+    Send unless `key` was already delivered within `remind_after_seconds` or is being sent right now, by this
+    process or (through the redis backed lock) by another pod. The sent marker is written only after the send
+    succeeds, so a failed send is retried by the next delivery.
     """
-    if await already_sent(cache, key):
+    if key in _sending or await already_sent(cache, key):
         return
-    if (
-        pod_lock_manager is not None
-        and await pod_lock_manager.acquire_lock(cronjob_id=key, ttl=_SEND_LOCK_TTL_SECONDS, allow_reentrant=False)
-        is False
-    ):
-        return
+    _sending.add(key)
     try:
-        if pod_lock_manager is not None and await already_sent(cache, key):
+        if (
+            pod_lock_manager is not None
+            and await pod_lock_manager.acquire_lock(cronjob_id=key, ttl=_SEND_LOCK_TTL_SECONDS, allow_reentrant=False)
+            is False
+        ):
             return
-        if await send() is False:
-            raise RuntimeError(f"{key} was not delivered")
-        await cache.async_set_cache(key=key, value="SENT", ttl=remind_after_seconds)
+        try:
+            if await already_sent(cache, key):
+                return
+            if await send() is False:
+                raise RuntimeError(f"{key} was not delivered")
+            await cache.async_set_cache(key=key, value="SENT", ttl=remind_after_seconds)
+        finally:
+            if pod_lock_manager is not None:
+                await pod_lock_manager.release_lock(cronjob_id=key)
     finally:
-        if pod_lock_manager is not None:
-            await pod_lock_manager.release_lock(cronjob_id=key)
+        _sending.discard(key)
 
 
 def process_slack_alerting_variables(

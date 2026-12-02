@@ -436,8 +436,9 @@ async def test_scheduled_daily_report_threads_the_pod_lock_manager_through():
 def _budget_alerting(alerting: list[str], cache: DualCache | None = None) -> tuple[SlackAlerting, list[httpx.Request]]:
     received: Final[list[httpx.Request]] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         received.append(request)
+        await asyncio.sleep(0)
         return httpx.Response(200)
 
     alerts: Final = SlackAlerting(
@@ -1443,17 +1444,8 @@ def _team_members_with_emails(monkeypatch: pytest.MonkeyPatch, emails: tuple[str
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock(db=database))
 
 
-_TEAM_OVER_BUDGET: Final = CallInfo(
-    token="hashed-team-key",
-    spend=2,
-    max_budget=1,
-    team_id="team-1",
-    team_alias="research",
-    event_group=Litellm_EntityType.TEAM,
-)
-_KEY_OVER_BUDGET: Final = CallInfo(
-    token="hashed-owner-key", spend=2, max_budget=1, user_email="owner@example.com", event_group=Litellm_EntityType.KEY
-)
+_TEAM_OVER_BUDGET = CallInfo(token="t", spend=2, max_budget=1, team_id="team-1", event_group=Litellm_EntityType.TEAM)
+_KEY_OVER_BUDGET = CallInfo(token="k", spend=2, max_budget=1, user_email="o@x.test", event_group=Litellm_EntityType.KEY)
 
 
 @pytest.mark.asyncio
@@ -1502,7 +1494,7 @@ async def test_failed_email_is_resent_by_the_next_refusal_without_a_second_teams
 
     await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
 
-    assert mailbox.delivered == ["owner@example.com"]
+    assert mailbox.delivered == ["o@x.test"]
     assert _posts_to(received, _TEAMS_URL) == 1
 
 
@@ -1522,6 +1514,18 @@ async def test_budget_alert_repeats_every_reminder_interval_while_still_over_bud
         await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
 
     assert (_posts_to(received, _TEAMS_URL), len(mailbox.delivered)) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_one_refusal_alerting_from_two_places_at_once_sends_each_budget_alert_once(monkeypatch) -> None:
+    _channels(monkeypatch)
+    alerts, received = _budget_alerting(["ms_teams", "webhook"])
+
+    await asyncio.gather(
+        alerts.budget_alerts("team_budget", _TEAM_OVER_BUDGET), alerts.budget_alerts("team_budget", _TEAM_OVER_BUDGET)
+    )
+
+    assert (_posts_to(received, _TEAMS_URL), _posts_to(received, _WEBHOOK_URL)) == (1, 1)
 
 
 @pytest.mark.asyncio
