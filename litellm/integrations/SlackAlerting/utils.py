@@ -20,16 +20,26 @@ else:
     Logging = Any
 
 
-async def deliver_independently(*deliveries: tuple[str, Awaitable[object] | None]) -> None:
+AlertDelivery = Callable[[], Awaitable[object]]
+
+
+async def _attempt(channel: str, deliver: AlertDelivery) -> None:
+    try:
+        await deliver()
+    except Exception as e:  # noqa: BLE001  # one channel failing must not stop the others; the failure is logged
+        verbose_proxy_logger.error("Alerting: %s delivery failed: %r", channel, e, exc_info=e)
+
+
+async def deliver_independently(*deliveries: tuple[str, AlertDelivery | None]) -> None:
     """
-    Await the enabled (non-None) alert deliveries concurrently, so one channel failing never stops the others.
+    Run the enabled (non-None) alert deliveries concurrently, so one channel failing never stops the others.
     Each failure is logged with its channel name instead of propagating.
     """
-    started: Final = tuple((channel, delivery) for channel, delivery in deliveries if delivery is not None)
-    results: Final = await asyncio.gather(*(delivery for _, delivery in started), return_exceptions=True)
-    for (channel, _), result in zip(started, results):
-        if isinstance(result, Exception):
-            verbose_proxy_logger.error("Alerting: %s delivery failed: %r", channel, result, exc_info=result)
+    attempts: Final = tuple(_attempt(channel, deliver) for channel, deliver in deliveries if deliver is not None)
+    if len(attempts) == 1:
+        await attempts[0]
+    else:
+        await asyncio.gather(*attempts)
 
 
 def process_slack_alerting_variables(

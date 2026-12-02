@@ -4621,13 +4621,13 @@ class ProxyLogging:
         await deliver_independently(
             (
                 "slack/ms_teams/webhook",
-                self.slack_alerting_instance.budget_alerts(type=type, user_info=user_info)
+                partial(self.slack_alerting_instance.budget_alerts, type=type, user_info=user_info)
                 if should_send_chat_or_webhook and self.slack_alerting_instance is not None
                 else None,
             ),
             (
                 "email",
-                self.email_logging_instance.budget_alerts(type=type, user_info=user_info)
+                partial(self.email_logging_instance.budget_alerts, type=type, user_info=user_info)
                 if should_send_email and self.email_logging_instance is not None
                 else None,
             ),

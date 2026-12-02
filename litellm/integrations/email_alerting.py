@@ -77,7 +77,7 @@ async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, .
 async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
     """
     Send an Email Alert to All Team Members when the Team Budget is crossed
-    Returns -> True if sent, False if not.
+    Returns -> False if any member's email could not be delivered, True otherwise (including when there is no member email).
     """
     from litellm.proxy.utils import send_email
 
@@ -101,7 +101,7 @@ async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
         verbose_proxy_logger.warning(
             "Email Alerting: no team member of team=%s has an email, skipping the team budget email", _team_id
         )
-        return False
+        return True
     verbose_logger.debug("Email Alerting: Sending team budget alert to %s", recipient_emails)
 
     event_name: Final = webhook_event.event_message

@@ -496,18 +496,22 @@ async def test_send_alert_prefers_slack_webhook_url_over_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_send_alert_raises_when_no_webhook_url_configured(monkeypatch):
+async def test_send_alert_logs_a_missing_webhook_url_instead_of_raising(monkeypatch, caplog):
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
     slack_alerting: Final = _slack_alerting_with_env_resolution()
 
-    with pytest.raises(ValueError, match="SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL"):
+    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
         await slack_alerting.send_alert(
             message="budget crossed",
             level="High",
             alert_type=AlertType.budget_alerts,
             alerting_metadata={},
         )
+
+    assert slack_alerting.log_queue == []
+    assert "slack delivery failed" in caplog.text
+    assert "SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL" in caplog.text
 
 
 SLACK_WEBHOOK_URL: Final = "https://hooks.slack.com/services/test"
@@ -779,31 +783,15 @@ async def test_budget_alerts_crossed(slack_alerting):
         mock_send_alert.assert_awaited_once()
 
 @pytest.mark.asyncio
-async def test_budget_alerts_crossed_again(slack_alerting):
-    user_max_budget = 100
-    user_current_spend = 101
-    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
-        await slack_alerting.budget_alerts(
-            "user_budget",
-            user_info=CallInfo(
-                token="",
-                spend=user_current_spend,
-                max_budget=user_max_budget,
-                event_group=Litellm_EntityType.USER,
-            ),
-        )
-        mock_send_alert.assert_awaited_once()
-        mock_send_alert.reset_mock()
-        await slack_alerting.budget_alerts(
-            "user_budget",
-            user_info=CallInfo(
-                token="",
-                spend=user_current_spend,
-                max_budget=user_max_budget,
-                event_group=Litellm_EntityType.USER,
-            ),
-        )
-        mock_send_alert.assert_not_awaited()
+async def test_budget_alerts_crossed_again(slack_alerting, monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T0/B0/X0")
+    slack_alerting.periodic_started = True
+    crossed: Final = CallInfo(token="", spend=101, max_budget=100, event_group=Litellm_EntityType.USER)
+
+    await slack_alerting.budget_alerts("user_budget", user_info=crossed)
+    await slack_alerting.budget_alerts("user_budget", user_info=crossed)
+
+    assert len(slack_alerting.log_queue) == 1
 
 @pytest.mark.asyncio
 async def test_daily_reports_unit_test(slack_alerting):
@@ -942,30 +930,26 @@ async def test_send_daily_reports_all_zero_or_none():
     ],
 )
 @pytest.mark.asyncio
-async def test_send_token_budget_crossed_alerts(alerting_type):
-    slack_alerting = SlackAlerting()
+async def test_send_token_budget_crossed_alerts(alerting_type, monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T0/B0/X0")
+    slack_alerting = SlackAlerting(alerting=["slack"], internal_usage_cache=DualCache())
+    slack_alerting.periodic_started = True
+    user_info = CallInfo(
+        token="sk-test-mock-token-606",
+        spend=86,
+        max_budget=100,
+        user_id="ishaan@berri.ai",
+        user_email="ishaan@berri.ai",
+        key_alias="my-test-key",
+        projected_exceeded_date="10/20/2024",
+        projected_spend=200,
+        event_group=Litellm_EntityType.KEY,
+    )
 
-    with patch.object(slack_alerting, "send_alert", new=AsyncMock()) as mock_send_alert:
-        user_info = {
-            "token": "sk-test-mock-token-606",
-            "spend": 86,
-            "max_budget": 100,
-            "user_id": "ishaan@berri.ai",
-            "user_email": "ishaan@berri.ai",
-            "key_alias": "my-test-key",
-            "projected_exceeded_date": "10/20/2024",
-            "projected_spend": 200,
-            "event_group": Litellm_EntityType.KEY,
-        }
+    for _ in range(50):
+        await slack_alerting.budget_alerts(type=alerting_type, user_info=user_info)
 
-        user_info = CallInfo(**user_info)
-
-        for _ in range(50):
-            await slack_alerting.budget_alerts(
-                type=alerting_type,
-                user_info=user_info,
-            )
-        mock_send_alert.assert_awaited_once()
+    assert len(slack_alerting.log_queue) == 1
 
 @pytest.mark.asyncio
 async def test_budget_alert_without_receiver_email_still_reaches_slack(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1513,3 +1497,43 @@ async def test_failing_budget_email_does_not_block_the_ms_teams_alert(monkeypatc
     assert _RecordingSMTP.deliveries == []
     queue: Final = TypeAdapter(list[AlertQueueItem]).validate_python(attribute_or_none(alerts, "log_queue"))
     assert [item["url"] for item in queue] == ["https://example.webhook.office.com/teams"]
+
+
+class _RefusingSMTP(_RecordingSMTP):
+    def send_message(self, msg: object, from_addr: str, to_addrs: str) -> None:
+        raise ConnectionRefusedError("smtp server is down")
+
+
+@pytest.mark.asyncio
+async def test_failed_budget_email_is_retried_without_resending_ms_teams(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: Final = _email_and_teams_alerting(monkeypatch)
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    key_crossed: Final = CallInfo(
+        token="sk-test-mock-token-owner",
+        spend=2,
+        max_budget=1,
+        user_email="owner@example.com",
+        event_group=Litellm_EntityType.KEY,
+    )
+
+    monkeypatch.setattr("smtplib.SMTP", _RefusingSMTP)
+    await alerts.budget_alerts(type="token_budget", user_info=key_crossed)
+    monkeypatch.setattr("smtplib.SMTP", _RecordingSMTP)
+    await alerts.budget_alerts(type="token_budget", user_info=key_crossed)
+    await alerts.budget_alerts(type="token_budget", user_info=key_crossed)
+
+    assert _RecordingSMTP.deliveries == ["owner@example.com"]
+    assert len(alerts.log_queue) == 1
+
+
+@pytest.mark.asyncio
+async def test_enabling_a_channel_without_its_config_warns_at_startup(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    monkeypatch.setenv("MS_TEAMS_WEBHOOK_URL", "https://example.webhook.office.com/teams")
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        SlackAlerting(internal_usage_cache=DualCache()).update_values(alerting=["email", "ms_teams"])
+
+    assert "'email' is enabled but SMTP_HOST is not set" in caplog.text
+    assert "'ms_teams'" not in caplog.text

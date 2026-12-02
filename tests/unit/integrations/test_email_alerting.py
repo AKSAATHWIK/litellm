@@ -46,7 +46,7 @@ async def test_deliveries_run_independently_and_failures_are_logged(caplog: pyte
         delivered.append("ms_teams")
 
     with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
-        await deliver_independently(("email", failing()), ("disabled", None), ("ms_teams", succeeding()))
+        await deliver_independently(("email", failing), ("disabled", None), ("ms_teams", succeeding))
 
     assert delivered == ["ms_teams"]
     assert "email delivery failed" in caplog.text
