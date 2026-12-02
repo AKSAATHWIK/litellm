@@ -4615,7 +4615,7 @@ class ProxyLogging:
         should_send_chat_or_webhook: Final = (
             not is_team_percentage_email
             and self.alerting is not None
-            and ("slack" in self.alerting or "ms_teams" in self.alerting or "webhook" in self.alerting)
+            and any(channel in self.alerting for channel in ("slack", "ms_teams", "webhook", "email"))
         )
         # Call email_logging_instance if:
         # 1. "email" is in alerting config, OR

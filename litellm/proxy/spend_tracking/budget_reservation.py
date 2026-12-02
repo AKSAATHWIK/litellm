@@ -45,6 +45,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.budget_throttle import should_throttle_budget_exceeded
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.timezone_utils import (
@@ -332,16 +333,20 @@ async def reserve_budget_for_request(
     # In that case we fall back to read-time enforcement only.
     if reservation_cost is None or reservation_cost <= 0:
         return None
-    return await _native_budget_plan(
-        counters=counters,
-        valid_token=valid_token,
-        reservation_cost=reservation_cost,
-        input_token_counts=hold.input_token_counts,
-        input_cost=apply_customer_cost_margin_to_estimate(
-            hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
-        ),
-        fail_closed_budget_enforcement=fail_closed_budget_enforcement,
-    )
+    try:
+        return await _native_budget_plan(
+            counters=counters,
+            valid_token=valid_token,
+            reservation_cost=reservation_cost,
+            input_token_counts=hold.input_token_counts,
+            input_cost=apply_customer_cost_margin_to_estimate(
+                hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
+            ),
+            fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        )
+    except litellm.BudgetExceededError as e:
+        alert_budget_refusal(e, counters, valid_token, proxy_logging_obj)
+        raise
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:

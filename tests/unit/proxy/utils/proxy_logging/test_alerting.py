@@ -138,13 +138,21 @@ async def test_budget_alerts_webhook_only_forwards_to_slack_alerting_instance(pr
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_email_only_skips_slack_alerting_instance(proxy_logging):
-    proxy_logging.alerting = ["email"]
-    proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock())
-    proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
-    await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
-    proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
-    proxy_logging.email_logging_instance.budget_alerts.assert_called_once()
+async def test_budget_alerts_with_only_email_enabled_emails_the_owner_of_a_key_over_budget(proxy_logging, monkeypatch):
+    smtp: Final = MagicMock()
+    monkeypatch.setattr("smtplib.SMTP", smtp)
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    proxy_logging.update_values(alerting=["email"], alert_types=[AlertType.budget_alerts], redis_cache=None)
+    over_budget: Final = CallInfo(
+        token="k", spend=2, max_budget=1, user_email="owner@example.com", event_group=Litellm_EntityType.KEY
+    )
+
+    await proxy_logging.budget_alerts(type="token_budget", user_info=over_budget)
+
+    smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+    assert smtp.return_value.__enter__.return_value.send_message.call_args.kwargs["to_addrs"] == "owner@example.com"
 
 
 @pytest.mark.asyncio

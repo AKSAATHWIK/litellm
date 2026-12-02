@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import litellm
+from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
@@ -45,11 +46,13 @@ async def deliver_independently(*deliveries: tuple[str, AlertDelivery | None]) -
 
 
 _SEND_LOCK_TTL_SECONDS: Final = 120
+_SENT_MARKER_TARGET: Final = "alert_sent_marker"
 _sending: Final[set[str]] = set()  # mutable-ok: keys this process is sending right now
 
 
 async def already_sent(cache: DualCache, key: str) -> bool:
-    return await cache.async_get_cache(key=key) is not None
+    with service_target(_SENT_MARKER_TARGET):
+        return await cache.async_get_cache(key=key) is not None
 
 
 async def deliver_once(
@@ -79,7 +82,8 @@ async def deliver_once(
                 return
             if await send() is False:
                 raise RuntimeError(f"{key} was not delivered")
-            await cache.async_set_cache(key=key, value="SENT", ttl=remind_after_seconds)
+            with service_target(_SENT_MARKER_TARGET):
+                await cache.async_set_cache(key=key, value="SENT", ttl=remind_after_seconds)
         finally:
             if pod_lock_manager is not None:
                 await pod_lock_manager.release_lock(cronjob_id=key)

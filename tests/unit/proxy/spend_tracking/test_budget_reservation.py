@@ -9,10 +9,12 @@ import wave
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
+from functools import partial
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
+import httpx
 import pytest
 from fastapi import Request
 
@@ -32,6 +34,7 @@ from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_b
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
+    BudgetCounter,
     _get_budget_counters,
     _get_team_member_budget_counter,
     input_cost_for_cost_info,
@@ -45,7 +48,10 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     reserve_budget_for_request,
 )
 from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_model
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.integrations.slack_alerting import AlertType, WebhookEvent
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
@@ -333,6 +339,74 @@ async def _reserve_for_tiny_budget_key(route: str, request_body: dict[str, objec
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
     )
+
+
+
+def _alerting_to_webhook(monkeypatch: pytest.MonkeyPatch) -> tuple[ProxyLogging, list[WebhookEvent]]:
+    posted: Final[list[WebhookEvent]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        posted.append(WebhookEvent.model_validate_json(request.content))
+        return httpx.Response(200)
+
+    monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.com/hook")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.update_values(alerting=["webhook"], alert_types=[AlertType.budget_alerts], redis_cache=None)
+    proxy_logging.slack_alerting_instance.async_http_handler = AsyncHTTPHandler(transport=httpx.MockTransport(receive))
+    return proxy_logging, posted
+
+
+async def _alert_tasks_settled() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_reservation_refuses_for_the_team_budget_sends_the_team_budget_alert(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_logging, posted = _alerting_to_webhook(monkeypatch)
+
+    reserve: Final = partial(
+        reserve_budget_for_request,
+        request_body={"model": "priced-model", "input": "hi", "max_output_tokens": 1000},
+        route="/v1/responses",
+        llm_router=_priced_responses_router(),
+        valid_token=UserAPIKeyAuth(token="hashed-team-key", team_id="team-1", team_alias="research"),
+        team_object=LiteLLM_TeamTable(team_id="team-1", max_budget=1.0, spend=0.0),
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=proxy_logging,
+    )
+    outcomes: Final = await asyncio.gather(*(reserve() for _ in range(10)), return_exceptions=True)
+    assert any(isinstance(outcome, litellm.BudgetExceededError) for outcome in outcomes)
+    await _alert_tasks_settled()
+
+    (sent,) = posted
+    assert (sent.event, sent.team_id, sent.team_alias, sent.max_budget) == ("budget_crossed", "team-1", "research", 1.0)
+
+
+_TEAM_BUDGET: Final = BudgetCounter("t", 1.0, 0.0, "Team", "team-1")
+
+
+@pytest.mark.parametrize(
+    ("kind", "counters"),
+    [
+        ("team", (BudgetCounter("w", 1.0, 0.0, "Team", "team-1:1d", spend_log_entity_id="team-1"),)),
+        ("team_member", (_TEAM_BUDGET, BudgetCounter("m", 1.0, 0.0, "TeamMember", "team-1"))),
+        ("end_user", (_TEAM_BUDGET, BudgetCounter("e", 1.0, 0.0, "EndUser", "team-1"))),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_refusal_on_a_budget_without_its_own_alert_sends_no_alert(kind, counters, monkeypatch) -> None:
+    proxy_logging, posted = _alerting_to_webhook(monkeypatch)
+    refusal = litellm.BudgetExceededError(current_cost=2.0, max_budget=1.0, entity_type=kind, entity_id="team-1")
+
+    alert_budget_refusal(refusal, counters, UserAPIKeyAuth(token="hashed", team_id="team-1"), proxy_logging)
+    await _alert_tasks_settled()
+
+    assert posted == []
 
 
 BEDROCK_SONNET: Final = "us.anthropic.claude-sonnet-4-6"

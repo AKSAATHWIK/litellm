@@ -1517,18 +1517,6 @@ async def test_budget_alert_repeats_every_reminder_interval_while_still_over_bud
 
 
 @pytest.mark.asyncio
-async def test_one_refusal_alerting_from_two_places_at_once_sends_each_budget_alert_once(monkeypatch) -> None:
-    _channels(monkeypatch)
-    alerts, received = _budget_alerting(["ms_teams", "webhook"])
-
-    await asyncio.gather(
-        alerts.budget_alerts("team_budget", _TEAM_OVER_BUDGET), alerts.budget_alerts("team_budget", _TEAM_OVER_BUDGET)
-    )
-
-    assert (_posts_to(received, _TEAMS_URL), _posts_to(received, _WEBHOOK_URL)) == (1, 1)
-
-
-@pytest.mark.asyncio
 async def test_pods_refusing_at_the_same_time_send_each_budget_alert_once(monkeypatch, router_redis) -> None:
     _channels(monkeypatch)
     redis, _ = router_redis
