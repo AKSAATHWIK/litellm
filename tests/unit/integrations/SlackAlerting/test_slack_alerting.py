@@ -5,7 +5,8 @@ import json
 import os
 import time
 import unittest
-from typing import Final
+from collections.abc import Callable
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -17,6 +18,8 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
 from litellm.integrations.SlackAlerting.slack_alerting import DeploymentMetrics, SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -1380,6 +1383,19 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     assert delivered is False
 
 
+_Fleet: TypeAlias = Callable[[], tuple[DualCache, PodLockManager | None]]
+
+
+@pytest.fixture(params=["one_pod_without_redis", "pods_sharing_redis"])
+def next_pod(request: pytest.FixtureRequest, router_redis: tuple[RedisCache, object]) -> _Fleet:
+    """Each call is the cache and lock of the pod handling the next request."""
+    redis, _ = router_redis
+    lone_cache: Final = DualCache()
+    if request.param == "one_pod_without_redis":
+        return lambda: (lone_cache, None)
+    return lambda: (DualCache(redis_cache=redis), PodLockManager(redis_cache=redis))
+
+
 _TEAMS_URL: Final = "https://example.webhook.office.com/teams"
 _WEBHOOK_URL: Final = "https://alerts.example.com/hook"
 
@@ -1474,48 +1490,56 @@ async def test_a_broken_email_channel_never_blocks_the_webhook_or_ms_teams(monke
     assert (_posts_to(received, _WEBHOOK_URL), _posts_to(received, _TEAMS_URL)) == (1, 1)
 
 
+async def _refuse(received: list[httpx.Request], next_pod: _Fleet, alerting: list[str], user_info: CallInfo) -> None:
+    cache, lock = next_pod()
+    alerts, pod_received = _budget_alerting(alerting, cache)
+    await alerts.budget_alerts(type="token_budget", user_info=user_info, pod_lock_manager=lock)
+    received.extend(pod_received)
+
+
 @pytest.mark.asyncio
-async def test_failed_email_is_resent_by_the_next_refusal_without_a_second_teams_card(monkeypatch) -> None:
+async def test_failed_email_is_resent_by_the_next_refusal_without_a_second_teams_card(monkeypatch, next_pod) -> None:
     mailbox: Final = _channels(monkeypatch)
-    alerts, received = _budget_alerting(["ms_teams", "email"])
+    received: Final[list[httpx.Request]] = []
     mailbox.refusing = True
-    await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+    await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
     mailbox.refusing = False
 
-    await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+    await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
+    await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
 
     assert mailbox.delivered == ["owner@example.com"]
     assert _posts_to(received, _TEAMS_URL) == 1
 
 
 @pytest.mark.asyncio
-async def test_budget_alert_repeats_every_reminder_interval_while_still_over_budget(monkeypatch) -> None:
+async def test_budget_alert_repeats_every_reminder_interval_while_still_over_budget(monkeypatch, next_pod) -> None:
     import time_machine
 
     mailbox: Final = _channels(monkeypatch)
-    alerts, received = _budget_alerting(["ms_teams", "email"])
+    received: Final[list[httpx.Request]] = []
     with time_machine.travel("2026-12-01T12:00:00Z", tick=False) as clock:
-        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+        await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
         clock.shift(23 * 3600)
-        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+        await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
         assert (_posts_to(received, _TEAMS_URL), len(mailbox.delivered)) == (1, 1)
 
         clock.shift(3601)
-        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+        await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
 
     assert (_posts_to(received, _TEAMS_URL), len(mailbox.delivered)) == (2, 2)
 
 
 @pytest.mark.asyncio
-async def test_pods_sharing_redis_send_each_budget_alert_once(monkeypatch, router_redis) -> None:
+async def test_pods_refusing_at_the_same_time_send_each_budget_alert_once(monkeypatch, router_redis) -> None:
     _channels(monkeypatch)
     redis, _ = router_redis
     first, first_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
     second, second_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
 
     await asyncio.gather(
-        first.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET),
-        second.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET),
+        first.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis)),
+        second.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis)),
     )
 
     assert _posts_to(first_received, _TEAMS_URL) + _posts_to(second_received, _TEAMS_URL) == 1

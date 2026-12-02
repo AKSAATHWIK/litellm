@@ -15,6 +15,7 @@ from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _Logging
+    from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 
     Logging = _Logging
 else:
@@ -43,42 +44,42 @@ async def deliver_independently(*deliveries: tuple[str, AlertDelivery | None]) -
         await asyncio.gather(*attempts)
 
 
-_CLAIM_LEASE_SECONDS: Final = 120
+_SEND_LOCK_TTL_SECONDS: Final = 120
 
 
-async def _claim(cache: DualCache, key: str) -> bool:
-    if cache.redis_cache is None:
-        if cache.in_memory_cache.get_cache(key) is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped cache key param
-            return False
-        await cache.async_set_cache(key, "SENDING", local_only=True, ttl=_CLAIM_LEASE_SECONDS)
-        return True
-    try:
-        claimed: Final = await cache.redis_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped **kwargs
-            key, "SENDING", ttl=_CLAIM_LEASE_SECONDS, nx=True
-        )
-    except Exception as e:  # noqa: BLE001  # an unreachable Redis must not drop the alert; a duplicate is the lesser harm
-        verbose_proxy_logger.error("Alerting: could not claim %s, sending without dedup: %r", key, e)
-        return True
-    return claimed is True
+async def already_sent(cache: DualCache, key: str) -> bool:
+    return await cache.async_get_cache(key=key) is not None
 
 
-async def deliver_once(cache: DualCache, key: str, send: AlertDelivery, remind_after_seconds: float) -> None:
+async def deliver_once(
+    cache: DualCache,
+    pod_lock_manager: "PodLockManager | None",
+    key: str,
+    send: AlertDelivery,
+    remind_after_seconds: float,
+) -> None:
     """
-    Send unless another delivery claimed `key` (shared across pods when the cache has Redis). The claim is a short
-    lease, extended to `remind_after_seconds` on success and released on failure, so a failed or crashed send is
-    retried by the next delivery instead of being suppressed.
+    Send unless `key` was already delivered within `remind_after_seconds`. The sent marker is written only after the
+    send succeeds, so a failed send is retried by the next delivery. While sending, a redis backed lock keeps other
+    pods (and concurrent requests on this pod) from sending the same alert; without one there is no fleet to coordinate.
     """
-    if not await _claim(cache, key):
+    if await already_sent(cache, key):
+        return
+    if (
+        pod_lock_manager is not None
+        and await pod_lock_manager.acquire_lock(cronjob_id=key, ttl=_SEND_LOCK_TTL_SECONDS, allow_reentrant=False)
+        is False
+    ):
         return
     try:
-        delivered: Final = await send() is not False
-    except Exception:
-        await cache.async_delete_cache(key)
-        raise
-    if not delivered:
-        await cache.async_delete_cache(key)
-        raise RuntimeError(f"{key} was not delivered")
-    await cache.async_set_cache(key, "SENT", ttl=remind_after_seconds, replace_ttl=True)
+        if pod_lock_manager is not None and await already_sent(cache, key):
+            return
+        if await send() is False:
+            raise RuntimeError(f"{key} was not delivered")
+        await cache.async_set_cache(key=key, value="SENT", ttl=remind_after_seconds)
+    finally:
+        if pod_lock_manager is not None:
+            await pod_lock_manager.release_lock(cronjob_id=key)
 
 
 def process_slack_alerting_variables(

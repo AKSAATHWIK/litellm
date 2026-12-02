@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from openai import APIError
 from pydantic import TypeAdapter
@@ -78,7 +78,13 @@ from .ms_teams import (
     build_ms_teams_payload,
     get_ms_teams_webhook_url,
 )
-from .utils import AlertDelivery, deliver_independently, deliver_once, process_slack_alerting_variables
+from .utils import (
+    AlertDelivery,
+    already_sent,
+    deliver_independently,
+    deliver_once,
+    process_slack_alerting_variables,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -104,19 +110,6 @@ _JSON_HEADERS: Final = MappingProxyType({"Content-type": "application/json"})
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:16]
-
-
-_Route: TypeAlias = Callable[[str, AlertDelivery], tuple[str, AlertDelivery]]
-
-
-def _without_dedup(destination: str, send: AlertDelivery) -> tuple[str, AlertDelivery]:
-    return destination, send
-
-
-def _deduplicated(
-    cache: DualCache, key_prefix: str, remind_after_seconds: float, destination: str, send: AlertDelivery
-) -> tuple[str, AlertDelivery]:
-    return destination, partial(deliver_once, cache, key_prefix + destination, send, remind_after_seconds)
 
 
 class _SupportsLookup(Protocol):
@@ -618,6 +611,7 @@ class SlackAlerting(CustomBatchLogger):
             "project_budget",
         ],
         user_info: CallInfo,
+        pod_lock_manager: "PodLockManager | None" = None,
     ):
         """
         Send a budget alert on slack or webhook
@@ -625,6 +619,7 @@ class SlackAlerting(CustomBatchLogger):
         Args:
             type: The type of budget alert to send
             user_info: The user info to send the alert for
+            pod_lock_manager: keeps pods sharing redis from sending the same alert at the same time
         """
         ## PREVENTITIVE ALERTING ## - https://github.com/BerriAI/litellm/issues/2727
         # - Alert once within 24hr period
@@ -667,7 +662,7 @@ class SlackAlerting(CustomBatchLogger):
         if event is not None and user_info.event_group is not None:
             # TODO: drop this check one release after 2026-12: it honors alerts already sent under the cache markers
             # the previous release wrote, which expire within budget_alert_ttl.
-            if await self.internal_usage_cache.async_get_cache(key=f"budget_alerts:{event}:{_id}") is not None:
+            if await already_sent(self.internal_usage_cache, f"budget_alerts:{event}:{_id}"):
                 return
             webhook_event: Final = WebhookEvent(
                 event=event,
@@ -692,13 +687,22 @@ class SlackAlerting(CustomBatchLogger):
             message: Final = event_message + "\n\n" + user_info_str
             if self.alerting:
                 self._ensure_periodic_flush_task()
-            route: Final = partial(
-                _deduplicated,
-                self.internal_usage_cache,
-                f"budget_alerts:{event}:{_id}:",
-                self.alerting_args.budget_alert_ttl,
+            await deliver_independently(
+                *(
+                    (
+                        destination,
+                        partial(
+                            deliver_once,
+                            self.internal_usage_cache,
+                            pod_lock_manager,
+                            f"budget_alerts:{event}:{_id}:{destination}",
+                            send,
+                            self.alerting_args.budget_alert_ttl,
+                        ),
+                    )
+                    for destination, send in await self._budget_alert_destinations(webhook_event, message)
+                )
             )
-            await deliver_independently(*self._budget_alert_destinations(webhook_event, message, route))
             return
         return
 
@@ -1452,16 +1456,17 @@ Model Info:
             verbose_proxy_logger.error("Error sending email alert %s", str(e))
             return False
 
-    def _budget_alert_destinations(
-        self, event: WebhookEvent, message: str, route: _Route, level: Literal["Low", "Medium", "High"] = "High"
+    async def _budget_alert_destinations(
+        self, event: WebhookEvent, message: str, level: Literal["Low", "Medium", "High"] = "High"
     ) -> tuple[tuple[str, AlertDelivery], ...]:
         """
-        Every destination this budget alert goes to, each as (stable destination id, send). Email looks up its
-        recipients when sent and routes each address on its own, so a failed lookup never stops the other channels.
+        Every destination this budget alert goes to, each as (stable destination id, send). Each send is one handoff
+        (one HTTP post, one email, or one digest entry), so its result is that destination's real delivery result.
         """
         alerting: Final = self.alerting or ()
         chat_message: Final = self._format_chat_message(message, level, AlertType.budget_alerts, {}, {})
-        channels: Final = (
+        emails: Final = await self._budget_email_recipients(event) if "email" in alerting else ()
+        return (
             *((("webhook", partial(self.send_webhook_alert, webhook_event=event)),) if "webhook" in alerting else ()),
             *(
                 ((MS_TEAMS_ALERTING_DESTINATION, partial(self._post_ms_teams_budget_alert, chat_message)),)
@@ -1469,11 +1474,15 @@ Model Info:
                 else ()
             ),
             *(self._budget_slack_destinations(chat_message, message, level) if "slack" in alerting else ()),
+            *(("email:" + _digest(address), partial(self._send_budget_email, event, address)) for address in emails),
         )
-        return (
-            *(route(destination, send) for destination, send in channels),
-            *((("email", partial(self._deliver_budget_emails, event, route)),) if "email" in alerting else ()),
-        )
+
+    async def _budget_email_recipients(self, event: WebhookEvent) -> tuple[str, ...]:
+        try:
+            return await budget_email_recipients(event)
+        except Exception as e:  # noqa: BLE001  # a failed lookup must not stop the other channels; the next alert retries
+            verbose_proxy_logger.error("Alerting: could not look up the budget alert email recipients: %r", e)
+            return ()
 
     def _budget_slack_destinations(
         self, chat_message: str, message: str, level: Literal["Low", "Medium", "High"]
@@ -1493,14 +1502,6 @@ Model Info:
         return tuple(
             ("slack:" + _digest(each), partial(self._post_alert, each, _JSON_HEADERS, {"text": chat_message}))
             for each in ((url,) if isinstance(url, str) else url)
-        )
-
-    async def _deliver_budget_emails(self, event: WebhookEvent, route: _Route) -> None:
-        await deliver_independently(
-            *(
-                route("email:" + _digest(address), partial(self._send_budget_email, event, address))
-                for address in await budget_email_recipients(event)
-            )
         )
 
     async def _send_budget_email(self, event: WebhookEvent, address: str) -> bool:
@@ -1560,7 +1561,7 @@ Model Info:
         if alert_type not in self.alert_types:
             return
         if alert_type == AlertType.budget_alerts and user_info is not None:
-            await deliver_independently(*self._budget_alert_destinations(user_info, message, _without_dedup, level))
+            await deliver_independently(*await self._budget_alert_destinations(user_info, message, level))
             return
         formatted_message: Final = self._format_chat_message(message, level, alert_type, alerting_metadata, kwargs)
         await deliver_independently(
