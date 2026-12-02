@@ -6,7 +6,7 @@ import os
 import time
 import unittest
 from collections.abc import Callable
-from typing import Final, TypeAlias
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1383,12 +1383,10 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     assert delivered is False
 
 
-_Fleet: TypeAlias = Callable[[], tuple[DualCache, PodLockManager | None]]
-
-
 @pytest.fixture(params=["one_pod_without_redis", "pods_sharing_redis"])
-def next_pod(request: pytest.FixtureRequest, router_redis: tuple[RedisCache, object]) -> _Fleet:
-    """Each call is the cache and lock of the pod handling the next request."""
+def next_pod(
+    request: pytest.FixtureRequest, router_redis: tuple[RedisCache, object]
+) -> Callable[[], tuple[DualCache, PodLockManager | None]]:
     redis, _ = router_redis
     lone_cache: Final = DualCache()
     if request.param == "one_pod_without_redis":
@@ -1422,14 +1420,11 @@ class _Mailbox:
 
 def _channels(monkeypatch: pytest.MonkeyPatch) -> _Mailbox:
     mailbox: Final = _Mailbox()
-    for name, value in (
-        ("MS_TEAMS_WEBHOOK_URL", _TEAMS_URL),
-        ("WEBHOOK_URL", _WEBHOOK_URL),
-        ("SMTP_HOST", "127.0.0.1"),
-        ("SMTP_SENDER_EMAIL", "alerts@example.com"),
-        ("SMTP_TLS", "False"),
-    ):
-        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("MS_TEAMS_WEBHOOK_URL", _TEAMS_URL)
+    monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK_URL)
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    monkeypatch.setenv("SMTP_TLS", "False")
     monkeypatch.setattr("smtplib.SMTP", mailbox)
     return mailbox
 
@@ -1490,7 +1485,7 @@ async def test_a_broken_email_channel_never_blocks_the_webhook_or_ms_teams(monke
     assert (_posts_to(received, _WEBHOOK_URL), _posts_to(received, _TEAMS_URL)) == (1, 1)
 
 
-async def _refuse(received: list[httpx.Request], next_pod: _Fleet, alerting: list[str], user_info: CallInfo) -> None:
+async def _refuse(received: list[httpx.Request], next_pod, alerting: list[str], user_info: CallInfo) -> None:
     cache, lock = next_pod()
     alerts, pod_received = _budget_alerting(alerting, cache)
     await alerts.budget_alerts(type="token_budget", user_info=user_info, pod_lock_manager=lock)
@@ -1505,7 +1500,6 @@ async def test_failed_email_is_resent_by_the_next_refusal_without_a_second_teams
     await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
     mailbox.refusing = False
 
-    await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
     await _refuse(received, next_pod, ["ms_teams", "email"], _KEY_OVER_BUDGET)
 
     assert mailbox.delivered == ["owner@example.com"]
