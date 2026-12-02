@@ -21,6 +21,8 @@ use litellm_router_core::{
     FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router, RouterEvent,
     SecretAt, SuccessReport, TokensUsed, UsageWindow,
     build::Install,
+    host::IoUsage,
+    pre_call_checks::IoReservation,
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
 };
@@ -503,6 +505,29 @@ impl RouterCoreHandle {
                 .map(|window| Finish::Counted {
                     key: window.map(tokens_key),
                 })
+        }))
+    }
+
+    /// Settle the io token reservation a deferred stream's attempt carried, on the tokens it
+    /// `used`: a success with no input/output split keeps it, a `failed` stream's hands it all
+    /// back; ends with `done`.
+    #[pyo3(signature = (reservation, used, failed=false))]
+    fn settle_io(
+        &self,
+        reservation: &Bound<'_, PyAny>,
+        used: &Bound<'_, PyAny>,
+        failed: bool,
+    ) -> PyResult<RouterCall> {
+        let reservation: IoReservation = serde_json::from_value(from_py_argument(reservation)?)
+            .map_err(|error| PyValueError::new_err(format!("bad io token reservation: {error}")))?;
+        let used: TokensUsed = from_py_argument(used)?;
+        let router = self.router.clone();
+        let used = used.io().or(failed.then(IoUsage::default));
+        Ok(RouterCall::new(async move {
+            router
+                .settle_io(&PythonRouterCache, &reservation, used)
+                .await;
+            Ok(Finish::Counted { key: None })
         }))
     }
 

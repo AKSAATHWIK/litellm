@@ -576,6 +576,29 @@ impl Router {
         }
     }
 
+    /// Settles an io token reservation a deferred stream's host held until the stream's usage was
+    /// known: on the tokens it `used`, all of it handed back on none, kept on `None`.
+    pub async fn settle_io<C: RouterCache>(
+        &self,
+        cache: &C,
+        reservation: &pre_call_checks::IoReservation,
+        used: Option<host::IoUsage>,
+    ) {
+        let admitted = pre_call_checks::Admitted::reserved(reservation.clone());
+        self.core
+            .config
+            .pre_call_checks
+            .settle(
+                cache,
+                pre_call_checks::Settled::Ended {
+                    admitted: &admitted,
+                    used,
+                },
+                self.core.clock.now(),
+            )
+            .await;
+    }
+
     /// A success a logging callback saw (`deployment_callback_on_success`), or a stream's that
     /// ended: counted for a configured deployment, with its tokens and request when it tracks
     /// usage. `counted` is the part of `used` its attempt already counted along with its request,

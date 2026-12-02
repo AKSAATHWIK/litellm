@@ -276,6 +276,15 @@ pub(crate) struct Admitted {
     pub(crate) io: Option<IoReservation>,
 }
 
+impl Admitted {
+    pub(crate) fn reserved(reservation: IoReservation) -> Self {
+        Self {
+            charged: Charged::new(),
+            io: Some(reservation),
+        }
+    }
+}
+
 /// The deployment's token windows must have room, then its request windows count this request in
 /// one round trip, refunded when that goes past a limit. A cache that fails lets the request
 /// through.
