@@ -345,8 +345,9 @@ async def _reserve_for_tiny_budget_key(route: str, request_body: dict[str, objec
 def _alerting_to_webhook(monkeypatch: pytest.MonkeyPatch) -> tuple[ProxyLogging, list[WebhookEvent]]:
     posted: Final[list[WebhookEvent]] = []
 
-    def receive(request: httpx.Request) -> httpx.Response:
+    async def receive(request: httpx.Request) -> httpx.Response:
         posted.append(WebhookEvent.model_validate_json(request.content))
+        await asyncio.sleep(0)
         return httpx.Response(200)
 
     monkeypatch.setenv("WEBHOOK_URL", "https://alerts.example.com/hook")

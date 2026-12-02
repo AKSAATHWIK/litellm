@@ -433,12 +433,14 @@ async def test_scheduled_daily_report_threads_the_pod_lock_manager_through():
     assert kwargs["pod_lock_manager"] is pod_lock_manager
 
 
-def _budget_alerting(alerting: list[str], cache: DualCache | None = None) -> tuple[SlackAlerting, list[httpx.Request]]:
+def _budget_alerting(
+    alerting: list[str], cache: DualCache | None = None, hold: asyncio.Event | None = None
+) -> tuple[SlackAlerting, list[httpx.Request]]:
     received: Final[list[httpx.Request]] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
         received.append(request)
-        await asyncio.sleep(0)
+        await (hold.wait() if hold is not None else asyncio.sleep(0))
         return httpx.Response(200)
 
     alerts: Final = SlackAlerting(
@@ -1517,18 +1519,35 @@ async def test_budget_alert_repeats_every_reminder_interval_while_still_over_bud
 
 
 @pytest.mark.asyncio
-async def test_pods_refusing_at_the_same_time_send_each_budget_alert_once(monkeypatch, router_redis) -> None:
+async def test_budget_alert_is_still_sent_when_the_redis_behind_the_send_lock_is_down(monkeypatch) -> None:
+    _channels(monkeypatch)
+    alerts, received = _budget_alerting(["ms_teams"])
+    down: Final = AsyncMock(side_effect=ConnectionError("redis is down"))
+    unreachable: Final = PodLockManager(redis_cache=MagicMock(async_set_cache=down, async_get_cache=down))
+
+    await alerts.budget_alerts("team_budget", _TEAM_OVER_BUDGET, unreachable)
+
+    assert _posts_to(received, _TEAMS_URL) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pod_does_not_send_a_budget_alert_another_pod_is_sending(monkeypatch, router_redis) -> None:
     _channels(monkeypatch)
     redis, _ = router_redis
-    first, first_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
+    release: Final = asyncio.Event()
+    first, first_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis), release)
     second, second_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
 
-    await asyncio.gather(
-        first.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis)),
-        second.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis)),
+    sending: Final = asyncio.create_task(
+        first.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis))
     )
+    while not first_received:
+        await asyncio.sleep(0)
+    await second.budget_alerts("team_budget", _TEAM_OVER_BUDGET, PodLockManager(redis_cache=redis))
+    release.set()
+    await sending
 
-    assert _posts_to(first_received, _TEAMS_URL) + _posts_to(second_received, _TEAMS_URL) == 1
+    assert (len(first_received), len(second_received)) == (1, 0)
 
 
 @pytest.mark.asyncio

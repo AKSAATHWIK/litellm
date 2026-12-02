@@ -178,6 +178,7 @@ class SlackAlerting(CustomBatchLogger):
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
         self.digest_buckets: dict[str, DigestEntry] = {}
         self.digest_lock = asyncio.Lock()
+        self._budget_alerts_sending: Final[set[str]] = set()  # mutable-ok: destinations being sent right now
         super().__init__(**kwargs, flush_lock=self.flush_lock)
 
     def _ensure_periodic_flush_task(self) -> None:
@@ -695,6 +696,7 @@ class SlackAlerting(CustomBatchLogger):
                             deliver_once,
                             self.internal_usage_cache,
                             pod_lock_manager,
+                            self._budget_alerts_sending,
                             f"budget_alerts:{event}:{_id}:{destination}",
                             send,
                             self.alerting_args.budget_alert_ttl,
