@@ -11,5 +11,5 @@ mod prompt;
 mod rules;
 
 pub use format::{CacheLimits, Counted, MarkFormat};
-pub use messages::place_messages;
+pub use messages::{Placed, place_messages};
 pub use policy::Policy;
