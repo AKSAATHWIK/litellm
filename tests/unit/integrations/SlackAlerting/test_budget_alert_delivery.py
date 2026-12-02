@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 import threading
 from types import SimpleNamespace
 from typing import Final
@@ -12,15 +13,22 @@ from starlette.requests import Request
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.integrations.SlackAlerting.budget_alert_delivery import BudgetAlertReceipt, InMemoryBudgetAlertReceipts
+from litellm.integrations.SlackAlerting.budget_alert_delivery import (
+    BudgetAlertDelivery,
+    BudgetAlertReceipt,
+    InMemoryBudgetAlertReceipts,
+    PendingBudgetAlert,
+)
+from litellm.integrations.SlackAlerting.utils import AlertDelivery
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import CallInfo, Litellm_EntityType, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType, WebhookEvent
 
 _TEAMS_URL: Final = "https://example.webhook.office.com/teams"
+_WEBHOOK_URL: Final = "https://alerts.example.com/hook"
 _START: Final = "2026-12-01T12:00:00Z"
 
 
@@ -205,6 +213,92 @@ async def test_slow_email_does_not_delay_the_ms_teams_alert(monkeypatch: pytest.
     assert len(receiver.teams_cards()) == 1
 
 
+@pytest.mark.asyncio
+async def test_team_member_lookup_failure_still_alerts_every_other_channel_and_emails_once_the_lookup_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts, receiver, mailbox = _alerting(monkeypatch, ["webhook", "ms_teams", "email"])
+    monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK_URL)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    with time_machine.travel(_START, tick=False) as clock:
+        await alerts.budget_alerts(type="team_budget", user_info=_team_over_budget())
+        assert len(receiver.teams_cards()) == 1
+        assert [str(request.url) for request in receiver.received].count(_WEBHOOK_URL) == 1
+        assert mailbox.delivered == []
+
+        _team_members_with_emails(monkeypatch, ("a@example.com", "b@example.com"))
+        clock.shift(120)
+        await alerts.retry_budget_alerts()
+
+    assert sorted(mailbox.delivered) == ["a@example.com", "b@example.com"]
+    assert len(receiver.teams_cards()) == 1
+
+
+def _pending(destination: str) -> PendingBudgetAlert:
+    return PendingBudgetAlert(
+        destination=destination,
+        message="Team Budget: Budget Crossed",
+        event=WebhookEvent(
+            event="budget_crossed",
+            event_message="Team Budget: Budget Crossed",
+            spend=2,
+            max_budget=1,
+            team_id="team-1",
+            event_group=Litellm_EntityType.TEAM,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_send_that_outlives_its_deadline_is_recorded_as_failed_and_retried() -> None:
+    delivery: Final = BudgetAlertDelivery(
+        InMemoryBudgetAlertReceipts(), timedelta(hours=24), send_deadline=timedelta(milliseconds=10)
+    )
+    now: Final = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    sent: Final[list[str]] = []
+
+    async def accept() -> None:
+        sent.append("ms_teams")
+
+    async def resolve(key: str, alert: PendingBudgetAlert) -> AlertDelivery:
+        return accept
+
+    with pytest.raises(TimeoutError):
+        await delivery.deliver("budget_alert:ms_teams", _pending("ms_teams"), asyncio.Event().wait, now)
+    await delivery.retry_due(resolve, now + timedelta(minutes=1))
+
+    assert sent == ["ms_teams"]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_whose_destination_cannot_be_resolved_backs_off_without_stopping_the_others() -> None:
+    receipts: Final = InMemoryBudgetAlertReceipts()
+    delivery: Final = BudgetAlertDelivery(receipts, timedelta(hours=24))
+    now: Final = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    sent: Final[list[str]] = []
+
+    async def refuse() -> bool:
+        return False
+
+    async def accept() -> None:
+        sent.append("ms_teams")
+
+    async def resolve(key: str, alert: PendingBudgetAlert) -> AlertDelivery:
+        if alert.destination == "email:abc":
+            raise ConnectionError("database unavailable")
+        return accept
+
+    for destination in ("email:abc", "ms_teams"):
+        with pytest.raises(RuntimeError):
+            await delivery.deliver(f"budget_alert:{destination}", _pending(destination), refuse, now)
+    await delivery.retry_due(resolve, now + timedelta(minutes=1))
+
+    assert sent == ["ms_teams"]
+    unresolved: Final = await receipts.get("budget_alert:email:abc")
+    assert unresolved is not None and unresolved.pending is not None
+    assert (unresolved.attempts, unresolved.next_due) == (2, now + timedelta(minutes=3))
+
+
 class _InterleavingReceipts(InMemoryBudgetAlertReceipts):
     async def get(self, key: str) -> BudgetAlertReceipt | None:
         receipt: Final = await super().get(key)
@@ -257,7 +351,9 @@ async def test_enabling_a_channel_without_its_config_warns_at_startup(
 
 
 @pytest.mark.asyncio
-async def test_a_budget_refusal_reaching_auth_alerts_even_when_no_check_alerted(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_budget_refusal_reaching_auth_alerts_even_when_no_check_alerted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     proxy_logging: Final = proxy_server.ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.update_values(alerting=["ms_teams"], alert_types=[AlertType.budget_alerts], redis_cache=None)
     receiver: Final = _Receiver()

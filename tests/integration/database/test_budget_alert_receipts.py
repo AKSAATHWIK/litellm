@@ -82,7 +82,9 @@ async def test_failed_delivery_is_retried_after_backoff_and_then_reminds_only_af
     receipts: tuple[PrismaClient, str],
 ) -> None:
     client, key_prefix = receipts
-    delivery: Final = BudgetAlertDelivery(ConfigBudgetAlertReceipts(ConfigRepository(client, use_writer=True)), _REMINDER)
+    delivery: Final = BudgetAlertDelivery(
+        ConfigBudgetAlertReceipts(ConfigRepository(client, use_writer=True)), _REMINDER
+    )
     key: Final = key_prefix + "email:abc"
     attempts: Final[list[datetime]] = []
 
@@ -94,7 +96,7 @@ async def test_failed_delivery_is_retried_after_backoff_and_then_reminds_only_af
         attempts.append(_NOW)
         return True
 
-    async def resolve(alert: PendingBudgetAlert) -> AlertDelivery | None:
+    async def resolve(key: str, alert: PendingBudgetAlert) -> AlertDelivery | None:
         return accept
 
     with pytest.raises(RuntimeError):

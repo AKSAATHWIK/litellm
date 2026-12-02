@@ -7,6 +7,7 @@ alert repeats while the budget stays exceeded. A failed receipt keeps the alert 
 backoff, independently of new requests.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Final, Protocol
@@ -21,6 +22,7 @@ from .utils import AlertDelivery
 
 RECEIPT_PREFIX: Final = "budget_alert:"
 _LEASE: Final = timedelta(minutes=2)
+_SEND_DEADLINE: Final = timedelta(minutes=1)
 _MAX_ATTEMPTS: Final = 10
 _MAX_BACKOFF: Final = timedelta(hours=1)
 
@@ -121,14 +123,18 @@ def _after_failure(claim: BudgetAlertReceipt, now: datetime, reminder: timedelta
 
 
 class BudgetAlertDelivery:
-    def __init__(self, receipts: BudgetAlertReceipts, reminder: timedelta) -> None:
+    def __init__(
+        self, receipts: BudgetAlertReceipts, reminder: timedelta, send_deadline: timedelta = _SEND_DEADLINE
+    ) -> None:
         self.receipts: Final = receipts
         self.reminder: Final = reminder
+        self.send_deadline: Final = send_deadline
 
     async def deliver(self, key: str, alert: PendingBudgetAlert, send: AlertDelivery, now: datetime) -> None:
         """
         Send unless this destination already got the alert within the reminder interval, is backing off after a
-        failure, or another pod holds the lease. Raises when the send fails, after recording it for retry.
+        failure, or another pod holds the lease. The send must finish well within the lease, so a slow destination
+        is not claimed and resent by another pod. Raises when the send fails, after recording it for retry.
         """
         previous: Final = await self.receipts.get(key)
         if previous is not None and (previous.next_due > now or previous.lease_until > now):
@@ -144,7 +150,7 @@ class BudgetAlertDelivery:
         if not await self.receipts.put_if_revision(key, claim, revision):
             return
         try:
-            delivered: Final = await send() is not False
+            delivered: Final = await asyncio.wait_for(send(), self.send_deadline.total_seconds()) is not False
         except Exception:
             await self.receipts.put_if_revision(key, _after_failure(claim, now, self.reminder), claim.revision)
             raise
@@ -166,27 +172,49 @@ class BudgetAlertDelivery:
         )
 
     async def retry_due(
-        self, resolve: Callable[[PendingBudgetAlert], Awaitable[AlertDelivery | None]], now: datetime
+        self, resolve: Callable[[str, PendingBudgetAlert], Awaitable[AlertDelivery | None]], now: datetime
     ) -> None:
-        """Resend every failed alert whose backoff has elapsed; drop those whose destination is no longer configured."""
-        for key, receipt in await self.receipts.pending():
-            alert = receipt.pending
-            if alert is None or receipt.next_due > now or receipt.lease_until > now:
-                continue
-            send = await resolve(alert)
-            if send is None:
-                await self.receipts.put_if_revision(
-                    key,
-                    receipt.model_copy(
-                        update={"revision": receipt.revision + 1, "next_due": now + self.reminder, "pending": None}
-                    ),
-                    receipt.revision,
-                )
-                continue
-            try:
-                await self.deliver(key, alert, send, now)
-            except Exception as e:  # noqa: BLE001  # one failing destination must not stop the other retries
-                verbose_proxy_logger.error("Alerting: %s budget alert retry failed: %r", alert.destination, e)
+        """
+        Resend, concurrently, every failed alert whose backoff has elapsed; drop those whose destination is no longer
+        configured. A failure to resolve a destination counts as a failed attempt of that alert alone.
+        """
+        await asyncio.gather(
+            *(
+                self._retry(key, receipt, receipt.pending, resolve, now)
+                for key, receipt in await self.receipts.pending()
+                if receipt.pending is not None and receipt.next_due <= now and receipt.lease_until <= now
+            )
+        )
+
+    async def _retry(
+        self,
+        key: str,
+        receipt: BudgetAlertReceipt,
+        alert: PendingBudgetAlert,
+        resolve: Callable[[str, PendingBudgetAlert], Awaitable[AlertDelivery | None]],
+        now: datetime,
+    ) -> None:
+        try:
+            send = await resolve(key, alert)
+        except Exception as e:  # noqa: BLE001  # one unresolvable destination must not stop the other retries
+            verbose_proxy_logger.error(
+                "Alerting: could not resolve the %s budget alert retry: %r", alert.destination, e
+            )
+            await self.receipts.put_if_revision(key, _after_failure(receipt, now, self.reminder), receipt.revision)
+            return
+        if send is None:
+            await self.receipts.put_if_revision(
+                key,
+                receipt.model_copy(
+                    update={"revision": receipt.revision + 1, "next_due": now + self.reminder, "pending": None}
+                ),
+                receipt.revision,
+            )
+            return
+        try:
+            await self.deliver(key, alert, send, now)
+        except Exception as e:  # noqa: BLE001  # one failing destination must not stop the other retries
+            verbose_proxy_logger.error("Alerting: %s budget alert retry failed: %r", alert.destination, e)
 
     async def prune(self, before: datetime) -> None:
         await self.receipts.prune(before)
