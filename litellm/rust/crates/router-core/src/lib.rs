@@ -654,6 +654,38 @@ impl Router {
             .await
     }
 
+    /// `async_admit_deployment_turn`: a later turn of a Responses websocket open on `deployment_id`
+    /// passes the checks' `admit` stage, as an attempt on it does.
+    pub async fn admit_turn<C: RouterCache>(
+        &self,
+        cache: &C,
+        deployment_id: &str,
+    ) -> Result<(), Error> {
+        let Some(deployment) = self.core.snapshot.load().registry.deployment(deployment_id) else {
+            return Ok(());
+        };
+        self.core
+            .config
+            .pre_call_checks
+            .admit(cache, &deployment, self.core.clock.now())
+            .await
+            .map(|_| ())
+    }
+
+    /// Settle total tokens from a finished Responses websocket turn on its opened deployment.
+    pub async fn settle_turn_usage<C: RouterCache>(
+        &self,
+        cache: &C,
+        deployment_id: &str,
+        total_tokens: u64,
+    ) {
+        let Some(deployment) = self.core.snapshot.load().registry.deployment(deployment_id) else {
+            return;
+        };
+        self.settle_used(cache, &deployment, TokensUsed::Total(total_tokens))
+            .await;
+    }
+
     /// The `settle` stage of the checks the core runs, for tokens an attempt did not settle itself.
     async fn settle_used<C: RouterCache>(
         &self,
