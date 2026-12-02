@@ -146,10 +146,10 @@ pub use crate::{
     },
     health::{Clock, Health, Outcome, SystemClock},
     host::{
-        Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
-        DeploymentBuildCall, Modalities, Provided, Raised, RegistryHost, RetryCause, RouterEvent,
-        RouterHost, RouterRequest, RoutingContext, SecretAt, SecretRef, SelectStage, Served,
-        TokenUsage, TokensUsed,
+        Attempt, AttemptFailure, Blocked, BuildPath, Built, CacheReads, CallError,
+        CallbackFiltered, DeploymentBuildCall, Modalities, Provided, Raised, RegistryHost,
+        RetryCause, RouterEvent, RouterHost, RouterRequest, RoutingContext, SecretAt, SecretRef,
+        SelectStage, Served, TokenUsage, TokensUsed,
     },
     outcome::{OutcomeCallbacks, OutcomeWrite},
     prerouting::{PreRoute, PreRouted},
@@ -667,7 +667,7 @@ impl Router {
         self.core
             .config
             .pre_call_checks
-            .admit(cache, &deployment, self.core.clock.now())
+            .admit(cache, &deployment, None, self.core.clock.now())
             .await
             .map(|_| ())
     }

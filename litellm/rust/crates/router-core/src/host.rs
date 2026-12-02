@@ -289,6 +289,9 @@ pub enum ModelInfoLookup {
 /// One attempt against one deployment.
 #[derive(Clone, Debug)]
 pub struct Attempt {
+    /// What the attempt reserved from its deployment's `itpm`/`otpm` windows, which a host whose
+    /// attempt is cancelled hands back itself: the core never sees the attempt end.
+    pub io_reservation: Option<crate::pre_call_checks::IoReservation>,
     pub op: Op,
     pub request: Arc<RouterRequest>,
     pub deployment: Arc<Deployment>,
@@ -346,6 +349,15 @@ impl TokensUsed {
             Self::Total(total) => *total,
         }
     }
+
+    /// The split an attempt's io token reservation settles on. `None` for a usage with no
+    /// input/output split: a bare total, or none at all.
+    pub fn io(&self) -> Option<IoUsage> {
+        match self {
+            Self::Billed(usage) if usage.total() > 0 => Some(usage.io()),
+            Self::Billed(_) | Self::Total(_) => None,
+        }
+    }
 }
 
 /// The fields of the pricing core's usage document (`litellm_cost::query::TokenUsage`, Python's
@@ -355,9 +367,18 @@ impl TokensUsed {
 pub struct TokenUsage {
     /// Prompt size as reported, cache reads and writes included.
     pub prompt_tokens: u64,
+    pub cache_read: CacheReads,
     /// Completion tokens, reasoning excluded.
     pub output: Modalities,
     pub reasoning: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CacheReads {
+    pub text: u64,
+    pub audio: u64,
+    pub image: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -379,6 +400,24 @@ impl TokenUsage {
             + output.video
             + self.reasoning
     }
+
+    fn io(&self) -> IoUsage {
+        let cache_read = self.cache_read;
+        let output = self.output;
+        IoUsage {
+            input: saturating_u32(
+                self.prompt_tokens
+                    .saturating_sub(cache_read.text + cache_read.audio + cache_read.image),
+            ),
+            output: saturating_u32(
+                output.text + output.audio + output.image + output.video + self.reasoning,
+            ),
+        }
+    }
+}
+
+fn saturating_u32(tokens: u64) -> u32 {
+    u32::try_from(tokens).unwrap_or(u32::MAX)
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -411,6 +450,32 @@ impl<R> Served<R> {
             tracks_usage: None,
         }
     }
+}
+
+/// What an attempt's `itpm`/`otpm` reservation is sized by.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct IoTokenFacts {
+    /// The request's estimated input tokens, 0 when the host could not count them.
+    pub input_tokens: u64,
+    /// The output cap the request itself sets (`max_tokens`, `max_completion_tokens`,
+    /// `max_output_tokens`).
+    pub requested_output: Option<u64>,
+    /// A Responses request (an `input` and no `messages`): the deployment's own cap is read from
+    /// `max_output_tokens` instead of the chat keys.
+    pub responses: bool,
+    /// The served model's `max_output_tokens` in the model catalog.
+    pub catalog_max_output: Option<u64>,
+    /// The share of the output window an uncapped request reserves at most
+    /// (`NO_MAX_TOKENS_TPM_RESERVATION_FRACTION`).
+    pub output_share: f64,
+}
+
+/// The tokens an attempt used, as its io token windows count them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct IoUsage {
+    /// Input tokens, less the ones read from a prompt cache.
+    pub input: u32,
+    pub output: u32,
 }
 
 /// A failed attempt, carrying the host's own error, which the core hands back unread when the call
@@ -819,6 +884,16 @@ pub trait RouterHost: Send + Sync {
         async { Ok(None) }
     }
 
+    /// The facts `itpm`/`otpm` reserve by for `attempt`. `None` from a host that reserves nothing
+    /// for it, which then runs with no reservation.
+    fn io_token_facts(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<Option<IoTokenFacts>, Error>> + Send {
+        let _ = attempt;
+        async { Ok(None) }
+    }
+
     /// The facts the `enable_pre_call_checks` filter decides by (token count, context windows,
     /// param support), for `candidates` and the deployments in `ctx.pool`. A host without them
     /// reports no input, so nothing is checked.
@@ -1055,7 +1130,7 @@ mod tests {
     }
 
     /// Each document is what `billed_usage` returned for a reply whose usage reported
-    /// `total_tokens`.
+    /// `total_tokens`, and whose input less cache reads and completion tokens make `io`.
     #[rstest]
     #[case::chat_with_cache_reads_and_reasoning(
         billed(
@@ -1066,7 +1141,8 @@ mod tests {
             json!({"text": 44, "audio": 0, "image": 0, "video": 0}),
             256,
         ),
-        1500
+        1500,
+        IoUsage { input: 176, output: 300 }
     )]
     #[case::chat_with_audio_output(
         billed(
@@ -1077,7 +1153,8 @@ mod tests {
             json!({"text": 20, "audio": 100, "image": 0, "video": 0}),
             0,
         ),
-        170
+        170,
+        IoUsage { input: 50, output: 120 }
     )]
     #[case::anthropic_with_cache_reads_and_writes(
         billed(
@@ -1088,7 +1165,8 @@ mod tests {
             json!({"text": 40, "audio": 0, "image": 0, "video": 0}),
             0,
         ),
-        2612
+        2612,
+        IoUsage { input: 524, output: 40 }
     )]
     #[case::responses_with_cache_reads_and_reasoning(
         billed(
@@ -1099,19 +1177,26 @@ mod tests {
             json!({"text": 72, "audio": 0, "image": 0, "video": 0}),
             128,
         ),
-        1100
+        1100,
+        IoUsage { input: 388, output: 200 }
     )]
-    fn the_total_of_a_billed_usage_document_is_its_usages_total_tokens(
+    fn a_billed_usage_document_counts_its_usages_total_tokens_and_io_split(
         #[case] document: Value,
         #[case] total_tokens: u64,
+        #[case] io: IoUsage,
     ) {
         let used: TokensUsed = serde_json::from_value(json!({"billed": document})).unwrap();
-        assert_eq!(used.total(), total_tokens);
+        assert_eq!((used.total(), used.io()), (total_tokens, Some(io)));
     }
 
     #[test]
-    fn a_usage_that_reported_only_its_total_counts_that_total() {
+    fn a_usage_that_reported_only_its_total_counts_that_total_with_no_io_split() {
         let used: TokensUsed = serde_json::from_value(json!({"total": 9})).unwrap();
-        assert_eq!(used.total(), 9);
+        assert_eq!((used.total(), used.io()), (9, None));
+    }
+
+    #[test]
+    fn a_usage_that_reported_nothing_has_no_io_split() {
+        assert_eq!(TokensUsed::default().io(), None);
     }
 }

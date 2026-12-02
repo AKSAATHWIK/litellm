@@ -1,5 +1,6 @@
-//! `enforce_model_rate_limits`: an attempt on a deployment past its declared `tpm`, `rpm`, `tpd`
-//! or `rpd` is refused, on the counters in the router's cache.
+//! `enforce_model_rate_limits`: an attempt on a deployment past its declared `tpm`, `rpm`, `tpd`,
+//! `rpd`, `itpm` or `otpm` is refused, on the counters in the router's cache. `io_token_limits`
+//! holds the `itpm`/`otpm` half.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,12 +11,18 @@ use serde_json::{Map, Value};
 
 use crate::{
     cache::{LimitCounter, LimitKind, RouterCache},
+    config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy, Refused},
     health::current_minute,
     registry::Deployment,
 };
 
 use super::Settled;
+use crate::host::{IoTokenFacts, IoUsage};
+
+mod io_token_limits;
+
+pub use io_token_limits::{IoReservation, Taken};
 
 use litellm_core_utils::first_seen::FirstSeen;
 
@@ -28,69 +35,45 @@ impl EnforceModelRateLimits {
     fn warns_both_limits(&self, deployment: &Deployment) -> bool {
         limits_tokens_both_ways(deployment) && self.warned_both_limits.first(deployment.id.clone())
     }
-    /// The `admit` stage: the deployment's token windows must have room, then its request windows count
-    /// this request in one round trip, refunded when that goes past a limit. A cache that fails lets
-    /// the request through.
+    /// Whether this endpoint reserves from `deployment`'s `itpm`/`otpm` windows.
+    pub(super) fn reserves_io_tokens(&self, op: &Op, deployment: &Deployment) -> bool {
+        !matches!(op.as_str(), "amoderation" | "arerank") && deployment.has_io_token_limits()
+    }
+
+    /// The `admit` stage: the attempt reserves its io tokens, then passes the deployment's
+    /// `tpm`/`rpm`/`tpd`/`rpd` windows. A refusal hands back what the attempt reserved.
     pub(super) async fn admit(
         &self,
         cache: &impl RouterCache,
         deployment: &Deployment,
+        io_facts: Option<&IoTokenFacts>,
         now: SystemTime,
-    ) -> Result<Charged, Error> {
+    ) -> Result<Admitted, Error> {
         if self.warns_both_limits(deployment) {
             tracing::warn!(
                 "Deployment '{}' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
                 deployment.id
             );
         }
-        let Windows { tokens, requests } = Limits::of(deployment).windows(now);
-        for window in &tokens {
-            let Some(limit) = window.limit else {
-                continue;
-            };
-            let used = cache.limit_usage(&window.counter(deployment), limit).await;
-            if let Ok(Some(usage)) = used
-                && usage >= limit
-            {
-                return Err(window.rate_limit_error(deployment, limit, usage));
+        let io = match io_facts {
+            Some(facts) => io_token_limits::reserve(cache, deployment, facts, now).await?,
+            None => None,
+        };
+        match admit_windows(cache, deployment, now).await {
+            Ok(charged) => Ok(Admitted { charged, io }),
+            Err(refusal) => {
+                if let Some(reservation) = &io {
+                    io_token_limits::settle(cache, reservation, Some(IoUsage::default()), now)
+                        .await;
+                }
+                Err(refusal)
             }
         }
-        let limited: Vec<(&Window, f64)> = requests
-            .iter()
-            .filter_map(|window| Some((window, window.limit?)))
-            .collect();
-        if limited.is_empty() {
-            return Ok(Charged::new());
-        }
-        let charged: Charged = limited
-            .iter()
-            .map(|(window, _)| (window.counter(deployment), window.ttl))
-            .collect();
-        let Some(counts) = cache
-            .add_limit_usages(&by(&charged, 1))
-            .await
-            .ok()
-            .flatten()
-            .filter(|counts| counts.len() == limited.len())
-        else {
-            return Ok(charged);
-        };
-        let Some(over) = limited
-            .iter()
-            .zip(&counts)
-            .find_map(|((window, limit), count)| {
-                let usage = count.trunc();
-                (usage > *limit).then(|| window.rate_limit_error(deployment, *limit, usage))
-            })
-        else {
-            return Ok(charged);
-        };
-        refund(cache, &charged).await;
-        Err(over)
     }
 
-    /// The `settle` stage: logged tokens count against the deployment's token windows, and an attempt
-    /// that never reached the provider hands back the requests it was counted in.
+    /// The `settle` stage: logged tokens count against the deployment's token windows, an attempt
+    /// settles its io token reservation on the tokens it used, and one that never reached the
+    /// provider hands back everything it took.
     pub(super) async fn settle(
         &self,
         cache: &impl RouterCache,
@@ -101,7 +84,13 @@ impl EnforceModelRateLimits {
             Settled::Logged { deployment, used } => {
                 count_tokens(cache, deployment, used.total(), now).await
             }
-            Settled::Unsent(admitted) => refund(cache, &admitted.rate_limited).await,
+            Settled::Unsent(admitted) => {
+                refund(cache, &admitted.rate_limited.charged).await;
+                settle_io(cache, &admitted.rate_limited, Some(IoUsage::default()), now).await;
+            }
+            Settled::Ended { admitted, used } => {
+                settle_io(cache, &admitted.rate_limited, *used, now).await;
+            }
         }
     }
 }
@@ -225,7 +214,7 @@ impl Limits {
 }
 
 /// A count as Python prints the `int` it is.
-fn whole(value: f64) -> String {
+pub(crate) fn whole(value: f64) -> String {
     match value.fract() == 0.0 && value.abs() < 1e15 {
         true => format!("{}", value as i64),
         false => value.to_string(),
@@ -278,7 +267,68 @@ fn limits_tokens_both_ways(deployment: &Deployment) -> bool {
 }
 
 /// The request windows an admitted attempt was counted in.
-pub(crate) type Charged = Vec<(LimitCounter, Duration)>;
+type Charged = Vec<(LimitCounter, Duration)>;
+
+/// What admitting an attempt took from the deployment's windows.
+#[derive(Debug, Default)]
+pub(crate) struct Admitted {
+    charged: Charged,
+    pub(crate) io: Option<IoReservation>,
+}
+
+/// The deployment's token windows must have room, then its request windows count this request in
+/// one round trip, refunded when that goes past a limit. A cache that fails lets the request
+/// through.
+async fn admit_windows(
+    cache: &impl RouterCache,
+    deployment: &Deployment,
+    now: SystemTime,
+) -> Result<Charged, Error> {
+    let Windows { tokens, requests } = Limits::of(deployment).windows(now);
+    for window in &tokens {
+        let Some(limit) = window.limit else {
+            continue;
+        };
+        let used = cache.limit_usage(&window.counter(deployment), limit).await;
+        if let Ok(Some(usage)) = used
+            && usage >= limit
+        {
+            return Err(window.rate_limit_error(deployment, limit, usage));
+        }
+    }
+    let limited: Vec<(&Window, f64)> = requests
+        .iter()
+        .filter_map(|window| Some((window, window.limit?)))
+        .collect();
+    if limited.is_empty() {
+        return Ok(Charged::new());
+    }
+    let charged: Charged = limited
+        .iter()
+        .map(|(window, _)| (window.counter(deployment), window.ttl))
+        .collect();
+    let Some(counts) = cache
+        .add_limit_usages(&by(&charged, 1))
+        .await
+        .ok()
+        .flatten()
+        .filter(|counts| counts.len() == limited.len())
+    else {
+        return Ok(charged);
+    };
+    let Some(over) = limited
+        .iter()
+        .zip(&counts)
+        .find_map(|((window, limit), count)| {
+            let usage = count.trunc();
+            (usage > *limit).then(|| window.rate_limit_error(deployment, *limit, usage))
+        })
+    else {
+        return Ok(charged);
+    };
+    refund(cache, &charged).await;
+    Err(over)
+}
 
 fn by(charged: &Charged, amount: i64) -> Vec<(LimitCounter, i64, Duration)> {
     charged
@@ -294,6 +344,17 @@ async fn refund(cache: &impl RouterCache, charged: &Charged) {
     }
     if let Err(error) = cache.add_limit_usages(&by(charged, -1)).await {
         tracing::debug!(%error, "the model rate limit refund was not recorded");
+    }
+}
+
+async fn settle_io(
+    cache: &impl RouterCache,
+    admitted: &Admitted,
+    used: Option<IoUsage>,
+    now: SystemTime,
+) {
+    if let Some(reservation) = &admitted.io {
+        io_token_limits::settle(cache, reservation, used, now).await;
     }
 }
 

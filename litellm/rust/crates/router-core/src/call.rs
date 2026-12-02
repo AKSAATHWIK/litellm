@@ -1461,6 +1461,7 @@ impl<H: RouterHost> Call<'_, H> {
                 Ok(None)
             );
         let attempt = Attempt {
+            io_reservation: None,
             op: op.clone(),
             request: request.clone(),
             deployment: deployment.clone(),
@@ -1489,34 +1490,50 @@ impl<H: RouterHost> Call<'_, H> {
         // (`increment_deployment_usage_for_response`), its success or failure when the host reports
         // the stream's end.
         let checks = &self.core.config.pre_call_checks;
-        let ran = match self.host.prepare(&attempt).await {
-            Err(failure) => Err(self.record_attempt_failure(failure, Some(&deployment.id))),
-            Ok(()) => match checks
-                .admit(self.host.cache(), &deployment, self.core.clock.now())
-                .await
-            {
-                Err(refusal) => {
-                    self.host.release(&attempt).await;
-                    Err(refusal)
-                }
-                Ok(admitted) => match self.host.attempt(&attempt).await {
-                    Ok(output) => Ok(output),
-                    Err(failure) => {
-                        if let AttemptFailure::Failed { facts, .. } = &failure
-                            && facts.unsent
-                        {
-                            checks
-                                .settle(
-                                    self.host.cache(),
-                                    Settled::Unsent(&admitted),
-                                    self.core.clock.now(),
-                                )
-                                .await;
-                        }
-                        Err(self.record_attempt_failure(failure, Some(&deployment.id)))
+        let (attempt, ran) = match self.host.prepare(&attempt).await {
+            Err(failure) => {
+                let failed = self.record_attempt_failure(failure, Some(&deployment.id));
+                (attempt, Err(failed))
+            }
+            Ok(()) => {
+                let io_facts = match checks.reserves_io_tokens(&attempt.op, &deployment) {
+                    true => self
+                        .host
+                        .io_token_facts(&attempt)
+                        .await
+                        .unwrap_or_else(|error| {
+                            warn!(deployment_id = %deployment.id, %error, "no io token facts; nothing reserved");
+                            None
+                        }),
+                    false => None,
+                };
+                let admitted = checks
+                    .admit(
+                        self.host.cache(),
+                        &deployment,
+                        io_facts.as_ref(),
+                        self.core.clock.now(),
+                    )
+                    .await;
+                match admitted {
+                    Err(refusal) => {
+                        self.host.release(&attempt).await;
+                        (attempt, Err(refusal))
                     }
-                },
-            },
+                    Ok(admitted) => {
+                        let attempt = Attempt {
+                            io_reservation: admitted.io_reservation().cloned(),
+                            ..attempt
+                        };
+                        let ran = self.host.attempt(&attempt).await;
+                        self.settle_admitted(&admitted, Ended::of(&ran)).await;
+                        let ran = ran.map_err(|failure| {
+                            self.record_attempt_failure(failure, Some(&deployment.id))
+                        });
+                        (attempt, ran)
+                    }
+                }
+            }
         };
         match ran {
             Ok(output) => {
@@ -1757,6 +1774,7 @@ impl<H: RouterHost> Call<'_, H> {
             crate::registry::Deployment::unrouted_stand_in(&target.group).map_err(Error::from)?,
         );
         let attempt = Attempt {
+            io_reservation: None,
             op: op.clone(),
             request: request.clone(),
             deployment,
@@ -1825,6 +1843,24 @@ impl<H: RouterHost> Call<'_, H> {
         if let Err(error) = counted {
             warn!(deployment_id = %deployment.id, error = %error, "usage was not recorded");
         }
+    }
+
+    /// What the attempt's outcome does to what admitting it took: a success settles its io token
+    /// reservation on the tokens it used (a deferred stream's when it ends), a failure on the
+    /// tokens a provider billed for it, and a failure before the provider was called hands back
+    /// everything.
+    async fn settle_admitted(&self, admitted: &crate::pre_call_checks::Admitted, ended: Ended) {
+        let (checks, cache, now) = (
+            &self.core.config.pre_call_checks,
+            self.host.cache(),
+            self.core.clock.now(),
+        );
+        let settled = match ended {
+            Ended::Deferred => return,
+            Ended::Used(used) => Settled::Ended { admitted, used },
+            Ended::Unsent => Settled::Unsent(admitted),
+        };
+        checks.settle(cache, settled, now).await;
     }
 
     /// `async_routing_strategy_pre_call_checks`' cooldown for a deployment a pre-call check
@@ -2091,4 +2127,31 @@ impl Level<'_> {
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.
 fn routed_name(target: &Target, candidates: &Candidates) -> Option<String> {
     (candidates.name != target.group).then(|| candidates.name.clone())
+}
+
+/// How an attempt ended, as what admitting it took is settled.
+enum Ended {
+    /// A stream whose end the host reports later.
+    Deferred,
+    /// The tokens it used: `None` when the host read none.
+    Used(Option<crate::host::IoUsage>),
+    /// It never reached the provider.
+    Unsent,
+}
+
+impl Ended {
+    fn of<R, F>(ran: &Result<Served<R>, AttemptFailure<F>>) -> Self {
+        match ran {
+            Ok(output) if output.deferred => Self::Deferred,
+            Ok(output) => Self::Used(output.used.io()),
+            Err(AttemptFailure::Failed { facts, .. }) if facts.unsent => Self::Unsent,
+            Err(AttemptFailure::Failed { facts, .. }) => Self::Used(Some(
+                facts
+                    .billed()
+                    .and_then(|billed| billed.used.io())
+                    .unwrap_or_default(),
+            )),
+            Err(AttemptFailure::Refused(_)) => Self::Used(Some(crate::host::IoUsage::default())),
+        }
+    }
 }
