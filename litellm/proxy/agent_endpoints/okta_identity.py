@@ -137,13 +137,21 @@ def _bound_identity(agent: AgentResponse) -> AgentIdentityBinding | None:
     return binding if binding is not None and binding.active else None
 
 
+def _binding_identifiers(binding: AgentIdentityBinding) -> frozenset[str]:
+    return (
+        frozenset((binding.client_id, binding.workload_principal_id))
+        if binding.workload_principal_id is not None
+        else frozenset((binding.client_id,))
+    )
+
+
 def _autonomous(
     agent: AgentResponse, claims: Mapping[str, object], client: str
 ) -> ManagedAgentContext | AgentIdentityFailure:
     binding: Final = _bound_identity(agent)
     if binding is None:
         return _DISABLED
-    if (claims.get("iss"), client) != (binding.issuer, binding.client_id):
+    if claims.get("iss") != binding.issuer or client not in _binding_identifiers(binding):
         return AgentIdentityFailure(message="Token does not match the registered Okta application")
     if agent.execution_mode == "delegated":
         return AgentIdentityFailure(message="Agent is not enabled for this execution mode")
@@ -161,7 +169,7 @@ def _delegated_binding(
     binding: Final = _bound_identity(agent)
     if binding is None:
         return _DISABLED
-    if (claims.get("iss"), client) != (binding.issuer, binding.client_id):
+    if claims.get("iss") != binding.issuer or client not in _binding_identifiers(binding):
         return AgentIdentityFailure(message="Token does not match the registered Okta application")
     return binding
 
@@ -230,7 +238,7 @@ async def _actor_token(
     binding: Final = _delegated_binding(agent, claims, token.actor)
     if isinstance(binding, AgentIdentityFailure):
         return binding
-    if token.actor != token.client:
+    if token.client not in _binding_identifiers(binding):
         return AgentIdentityFailure(message="Token actor does not match its client")
     return await _delegated(agent, binding, claims, token.uid, person, token.chain)
 
@@ -285,19 +293,36 @@ def _id_jag_scope_failure(binding: AgentIdentityBinding, claims: Mapping[str, ob
     return None
 
 
+async def _resolve_id_jag_agent(
+    claims: Mapping[str, object], client_id: str, issuer: OktaIssuer, lookup: BindingLookup
+) -> tuple[AgentResponse | AgentIdentityFailure | None, str]:
+    if "act" in claims:
+        top: Final = _act_claim(claims["act"])
+        if top is None:
+            return AgentIdentityFailure(message="Invalid actor claim"), client_id
+        actor_bound: Final = await lookup(issuer.org, top.sub, check_retired=True)
+        if isinstance(actor_bound, AgentIdentityFailure):
+            return actor_bound, top.sub
+        if actor_bound is not None:
+            if actor_bound.execution_mode == "autonomous":
+                return AgentIdentityFailure(message="Agent is not enabled for this execution mode"), top.sub
+            return actor_bound, top.sub
+    return await _delegated_agent(lookup, issuer.org, client_id, check_retired=True), client_id
+
+
 async def id_jag_agent(
     claims: Mapping[str, object], client_id: str, user_id: str, team_id: str | None, agents: IdJagAgents
 ) -> AgentStamp | AgentIdentityFailure | None:
     issuer: Final = agents.issuers.get(str(claims.get("iss")))
     if issuer is None:
         return None
-    agent: Final = await _delegated_agent(agents.lookup, issuer.org, client_id, check_retired=True)
+    agent, matched_id = await _resolve_id_jag_agent(claims, client_id, issuer, agents.lookup)
     if agent is None or isinstance(agent, AgentIdentityFailure):
         return agent
     binding: Final = _bound_identity(agent)
     if binding is None:
         return AgentIdentityFailure(message=f"agent {agent.agent_id} is disabled")
-    if (binding.provider, binding.tenant_id, binding.client_id) != ("okta", issuer.org, client_id):
+    if (binding.provider, binding.tenant_id) != ("okta", issuer.org) or matched_id not in _binding_identifiers(binding):
         return AgentIdentityFailure(message="Agent binding changed; redeem a new assertion")
     scope_failure: Final = _id_jag_scope_failure(binding, claims)
     if scope_failure is not None:
