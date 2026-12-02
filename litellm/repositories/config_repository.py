@@ -35,7 +35,7 @@ class _ConfigRow(Protocol):
 class _ConfigTable(Protocol):
     async def find_unique(self, *, where: Mapping[str, str]) -> _ConfigRow | None: ...
 
-    async def find_many(self) -> Sequence[_ConfigRow]: ...
+    async def find_many(self, *, where: Mapping[str, object] | None = None) -> Sequence[_ConfigRow]: ...
 
     async def upsert(self, *, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> _ConfigRow: ...
 
@@ -207,6 +207,18 @@ class ConfigRepository:
                 param_value = _decoded_json(param_value)
             result[record.param_name] = param_value
         return result
+
+    async def params_with_prefix(self, prefix: str) -> tuple[ConfigParam, ...]:
+        records: Final = await self._config_table.find_many(where={"param_name": {"startswith": prefix}})
+        return tuple(
+            ConfigParam(
+                param_name=record.param_name,
+                param_value=_decoded_json(record.param_value)
+                if isinstance(record.param_value, str)
+                else record.param_value,
+            )
+            for record in records
+        )
 
     async def delete_params_older_than(self, prefix: str, before: datetime) -> int:
         """Expire operational config records using the timestamp written by revision claims."""

@@ -34,7 +34,9 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.integrations.SlackAlerting.budget_alert_delivery import InMemoryBudgetAlertReceipts
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.base_llm.managed_resources.utils import encode_unified_id, generate_unified_id_string
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
@@ -8562,7 +8564,7 @@ async def test_common_checks_over_budget_user_can_still_call_zero_cost_model():
 async def _run_internal_user_budget_alert(
     *,
     spend: float,
-) -> tuple[AsyncMock, litellm.BudgetExceededError | None]:
+) -> tuple[list[WebhookEvent], litellm.BudgetExceededError | None]:
     from fastapi import Request
 
     from litellm.proxy.auth.auth_checks import common_checks
@@ -8574,8 +8576,17 @@ async def _run_internal_user_budget_alert(
         max_budget=100.0,
     )
     token: Final = UserAPIKeyAuth(token="hashed-key-1", user_id="user-1")
-    slack_alerting: Final = SlackAlerting(alerting=["webhook"])
-    send_alert: Final = AsyncMock()
+    posted: Final[list[WebhookEvent]] = []
+
+    def _webhook(request: httpx.Request) -> httpx.Response:
+        posted.append(WebhookEvent.model_validate_json(request.content))
+        return httpx.Response(200)
+
+    slack_alerting: Final = SlackAlerting(
+        alerting=["webhook"],
+        async_http_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_webhook)),
+        budget_alert_receipts=InMemoryBudgetAlertReceipts(),
+    )
     alert_finished: Final = asyncio.Event()
 
     async def _get_spend(
@@ -8631,30 +8642,28 @@ async def _run_internal_user_budget_alert(
         patch(  # test-quality-ok: common_checks imports get_current_spend locally
             "litellm.proxy.proxy_server.get_current_spend", _get_spend
         ),
-        patch.object(slack_alerting, "send_alert", send_alert),
+        patch.dict("os.environ", {"WEBHOOK_URL": "https://alerts.example.com/litellm"}),
     ):
         error: Final = await _check_for_error()
         await asyncio.wait_for(alert_finished.wait(), timeout=1.0)
 
-    return send_alert, error
+    return posted, error
 
 
 @pytest.mark.asyncio
 async def test_common_checks_internal_user_budget_below_threshold_does_not_emit_alert():
-    send_alert, error = await _run_internal_user_budget_alert(spend=84.0)
+    posted, error = await _run_internal_user_budget_alert(spend=84.0)
 
     assert error is None
-    send_alert.assert_not_awaited()
+    assert posted == []
 
 
 @pytest.mark.asyncio
 async def test_common_checks_internal_user_budget_emits_user_threshold_event():
-    send_alert, error = await _run_internal_user_budget_alert(spend=85.0)
+    posted, error = await _run_internal_user_budget_alert(spend=85.0)
 
     assert error is None
-    send_alert.assert_awaited_once()
-    event: Final = send_alert.await_args.kwargs["user_info"]
-    assert isinstance(event, WebhookEvent)
+    (event,) = posted
     assert event.event == "threshold_crossed"
     assert event.event_group == Litellm_EntityType.USER
     assert event.user_id == "user-1"
@@ -8669,14 +8678,12 @@ async def test_common_checks_internal_user_budget_emits_user_threshold_event():
 
 @pytest.mark.asyncio
 async def test_common_checks_internal_user_budget_emits_crossed_event_and_rejects():
-    send_alert, error = await _run_internal_user_budget_alert(spend=100.0)
+    posted, error = await _run_internal_user_budget_alert(spend=100.0)
 
     assert error is not None
     assert error.current_cost == 100.0
     assert error.max_budget == 100.0
-    send_alert.assert_awaited_once()
-    event: Final = send_alert.await_args.kwargs["user_info"]
-    assert isinstance(event, WebhookEvent)
+    (event,) = posted
     assert event.event == "budget_crossed"
     assert event.event_group == Litellm_EntityType.USER
     assert event.user_id == "user-1"

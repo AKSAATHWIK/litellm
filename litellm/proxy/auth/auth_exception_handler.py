@@ -29,6 +29,7 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
     mark_invalid_virtual_key_error,
     normalize_request_route,
 )
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
@@ -272,6 +273,8 @@ class UserAPIKeyAuthExceptionHandler:
                 exc_info=True if litellm.log_client_error_tracebacks or not is_expected_client_error(e) else None,
                 extra=log_extra,
             )
+            if isinstance(e, litellm.BudgetExceededError):
+                alert_budget_refusal(e, resolved_identity, proxy_logging_obj)
 
             # Log this exception to OTEL, Datadog etc. Reuse the identity resolved
             # before the failure (team alias/id, metadata, user) so the failed span
