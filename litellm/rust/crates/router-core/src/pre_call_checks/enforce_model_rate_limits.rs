@@ -88,10 +88,9 @@ impl EnforceModelRateLimits {
         now: SystemTime,
     ) {
         match settled {
-            Settled::Logged {
-                deployment,
-                total_tokens,
-            } => count_tokens(cache, deployment, *total_tokens, now).await,
+            Settled::Logged { deployment, used } => {
+                count_tokens(cache, deployment, used.total(), now).await
+            }
         }
     }
 }

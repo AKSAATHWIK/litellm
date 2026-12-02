@@ -142,7 +142,7 @@ fn read(block: SseBlock, requested: &str, stamp: StampEvent) -> (SseBlock, bool)
 mod tests {
     use futures_util::{StreamExt, stream};
     use litellm_framer::sse;
-    use litellm_router_core::{Served, call::StreamOrigin};
+    use litellm_router_core::{Served, TokensUsed, call::StreamOrigin};
     use rstest::rstest;
     use serde_json::json;
 
@@ -168,7 +168,7 @@ mod tests {
 
     fn reported(attempted_fallbacks: u32) -> RouterResponse<()> {
         RouterResponse {
-            output: Served::new((), 0),
+            output: Served::new((), TokensUsed::default()),
             deployment_id: "d1".to_owned(),
             name: "public".to_owned(),
             model_group: "public".to_owned(),

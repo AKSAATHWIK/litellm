@@ -8,11 +8,12 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error, FailureKind,
-    FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter, LimitKind, Op,
-    OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
-    RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
-    SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
+    Attempt, AttemptError, AttemptFailure, BilledResponse, CallbackFiltered, Deployment, Error,
+    FailureKind, FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter,
+    LimitKind, Op, OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache,
+    RouterConfig, RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse,
+    RoutingContext, SeededRandomness, SelectStage, Served, SuccessReport, TokensUsed, UsageCounts,
+    UsageWindow,
     call::{NoResponse, StreamOrigin},
     fallback::Fallbacks,
     health::CooldownValue,
@@ -286,7 +287,7 @@ impl RouterHost for ScriptedHost {
             None => Ok(Served {
                 deferred: self.deferred,
                 tracks_usage: self.tracks_usage,
-                ..Served::new(attempt.deployment.id.clone(), 10)
+                ..Served::new(attempt.deployment.id.clone(), TokensUsed::Total(10))
             }),
         }
     }
@@ -407,12 +408,18 @@ impl Hosted {
     async fn report_success(
         &self,
         id: &str,
-        total_tokens: f64,
-        requests: f64,
+        used: TokensUsed,
+        counted: Option<u64>,
         report: SuccessReport,
     ) -> Result<Option<UsageWindow>, Error> {
         self.router
-            .report_success(self.host.cache(), id, total_tokens, requests, report)
+            .report_success(self.host.cache(), id, used, counted, report)
+            .await
+    }
+
+    async fn count_success(&self, id: &str, used: TokensUsed) -> Result<bool, Error> {
+        self.router
+            .count_success(self.host.cache(), id, used, OutcomeCallbacks::default())
             .await
     }
 
@@ -1455,7 +1462,10 @@ async fn a_reported_success_keeps_the_filled_wildcard_model() {
         usage_model: Some("openai/gpt-4o".to_owned()),
         ..SuccessReport::default()
     };
-    router.report_success("w1", 7.0, 0.0, report).await.unwrap();
+    router
+        .report_success("w1", TokensUsed::Total(7), Some(0), report)
+        .await
+        .unwrap();
     let minute = current_minute(std::time::SystemTime::now());
     let tokens = |model: &str| {
         host.cache
@@ -1522,7 +1532,10 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     .unwrap();
     let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     failure.uncounted_request = uncounted_request;
-    failure.billed_response_tokens = 1110;
+    failure.billed_response = Some(Box::new(BilledResponse {
+        used: TokensUsed::Total(1110),
+        tracks_usage: None,
+    }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("aimage_generation"), request()).await;
@@ -5730,12 +5743,19 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
 
 /// An attempt that failed on an answer the provider billed counts those tokens against the token
 /// windows, as `ModelRateLimitingCheck` counts `billed_deployment_tokens` on failure, so the next
-/// request is refused for them.
+/// request is refused for them, whether or not the answer counts against the deployment's usage.
 #[rstest]
+#[case::by_its_limits(None)]
+#[case::not_its_usage(Some(false))]
 #[tokio::test]
-async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
+async fn a_billed_failure_counts_its_tokens_against_the_token_windows(
+    #[case] tracks_usage: Option<bool>,
+) {
     let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
-    billed.billed_response_tokens = 1110;
+    billed.billed_response = Some(Box::new(BilledResponse {
+        used: TokensUsed::Total(1110),
+        tracks_usage,
+    }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
     let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
 
@@ -5763,7 +5783,10 @@ async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
 #[tokio::test]
 async fn a_billed_failure_counts_its_tokens_when_failure_callback_is_disabled() {
     let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
-    billed.billed_response_tokens = 1110;
+    billed.billed_response = Some(Box::new(BilledResponse {
+        used: TokensUsed::Total(1110),
+        tracks_usage: None,
+    }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
     let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
     let mut failed_request = request();
@@ -5789,6 +5812,63 @@ async fn a_billed_failure_counts_its_tokens_when_failure_callback_is_disabled() 
             "Model rate limit exceeded. TPM limit=1000, current usage=1110",
             Some(1110.0)
         )
+    );
+}
+
+/// A sync stream's success is counted without its usage, so its tokens settle the token windows
+/// then (`ModelRateLimitingCheck.log_success_event`), and the next request is refused for them.
+#[tokio::test]
+async fn a_sync_streams_tokens_count_once_its_success_is_counted() {
+    let host = Arc::new(ScriptedHost {
+        deferred: true,
+        ..ScriptedHost::default()
+    });
+    let router = rate_limiting(json!({"tpm": 10}), true, host.clone());
+
+    router
+        .call(Op::from("completion"), request())
+        .await
+        .unwrap();
+    router
+        .count_success("p1", TokensUsed::Total(10))
+        .await
+        .unwrap();
+    let after = router.call(Op::from("completion"), request()).await;
+
+    assert_eq!(
+        refusal(after).3,
+        "Model rate limit exceeded. TPM limit=10, current usage=10"
+    );
+}
+
+/// A stream's attempt counted part of its tokens with its request; its end adds only the rest to
+/// the deployment's usage, but every token to the token windows, which the attempt left alone.
+#[tokio::test]
+async fn a_streams_end_counts_all_its_tokens_against_the_token_windows() {
+    let host = Arc::new(ScriptedHost {
+        deferred: true,
+        ..ScriptedHost::default()
+    });
+    let router = rate_limiting(json!({"tpm": 10}), true, host.clone());
+
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    router
+        .report_success(
+            "p1",
+            TokensUsed::Total(10),
+            Some(4),
+            SuccessReport::default(),
+        )
+        .await
+        .unwrap();
+    let after = router.call(Op::from("acompletion"), request()).await;
+
+    assert_eq!(
+        refusal(after).3,
+        "Model rate limit exceeded. TPM limit=10, current usage=10"
     );
 }
 
@@ -6027,7 +6107,12 @@ async fn a_streams_tokens_count_once_the_host_reports_its_end() {
         .unwrap();
     let before = router.call(Op::from("acompletion"), request()).await;
     router
-        .report_success("p1", 10.0, 0.0, SuccessReport::default())
+        .report_success(
+            "p1",
+            TokensUsed::Total(10),
+            Some(0),
+            SuccessReport::default(),
+        )
         .await
         .unwrap();
     let after = router.call(Op::from("acompletion"), request()).await;

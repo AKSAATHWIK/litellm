@@ -21,7 +21,7 @@ use litellm_gateway_auth_core::{
 use litellm_inference::Error as InferenceError;
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
-    RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
+    RouterHost, RouterRequest, RouterResponse, Served, TokensUsed, call::NoResponse, resolve,
 };
 use litellm_router_types::Spelled;
 use serde_json::{Map, Value};
@@ -149,8 +149,8 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
     let Some(chunks) = A::stream_chunks(&mut output) else {
-        let total_tokens = A::counts(&output).map_or(0, Counts::total);
-        return Ok(Served::new((output, recorded), total_tokens));
+        let used = A::counts(&output).map_or_else(TokensUsed::default, Counts::used);
+        return Ok(Served::new((output, recorded), used));
     };
     chunks.push_stage(BlockWatcher::new(|block| {
         if let Some(event) = &block.event {
@@ -164,7 +164,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     ));
     Ok(Served {
         deferred: true,
-        ..Served::new((output, recorded), 0)
+        ..Served::new((output, recorded), TokensUsed::default())
     })
 }
 
@@ -790,7 +790,7 @@ mod tests {
             );
             Ok(Served {
                 deferred: true,
-                ..Served::new(sent, 0)
+                ..Served::new(sent, TokensUsed::default())
             })
         }
 

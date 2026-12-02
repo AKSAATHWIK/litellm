@@ -321,18 +321,77 @@ pub struct Attempt {
     pub provider_refused_window: bool,
 }
 
+/// The tokens a provider reported for one answer. An answer that reported none is the zero
+/// [`TokenUsage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokensUsed {
+    /// The usage document the pricing core prices the answer by.
+    Billed(TokenUsage),
+    /// A usage that reported its `total_tokens` alone, with no prompt or completion tokens.
+    Total(u64),
+}
+
+impl Default for TokensUsed {
+    fn default() -> Self {
+        Self::Billed(TokenUsage::default())
+    }
+}
+
+impl TokensUsed {
+    /// Prompt plus completion tokens, the usage's `total_tokens`.
+    pub fn total(&self) -> u64 {
+        match self {
+            Self::Billed(usage) => usage.total(),
+            Self::Total(total) => *total,
+        }
+    }
+}
+
+/// The fields of the pricing core's usage document (`litellm_cost::query::TokenUsage`, Python's
+/// `billed_usage`) the core counts by, under the same names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TokenUsage {
+    /// Prompt size as reported, cache reads and writes included.
+    pub prompt_tokens: u64,
+    /// Completion tokens, reasoning excluded.
+    pub output: Modalities,
+    pub reasoning: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Modalities {
+    pub text: u64,
+    pub audio: u64,
+    pub image: u64,
+    pub video: u64,
+}
+
+impl TokenUsage {
+    fn total(&self) -> u64 {
+        let output = self.output;
+        self.prompt_tokens
+            + output.text
+            + output.audio
+            + output.image
+            + output.video
+            + self.reasoning
+    }
+}
+
 /// What a successful attempt returns: the host's own response, which the core hands back
 /// unread, and the facts the core records the outcome by.
 #[derive(Clone, Debug)]
 pub struct Served<R> {
     pub response: R,
-    /// Prompt plus completion tokens, counted against the deployment's per-minute usage.
-    pub total_tokens: u64,
+    pub used: TokensUsed,
     /// A response the provider blocked, which the router may raise to fall back.
     pub blocked: Option<Blocked>,
     /// A stream the host reports the outcome of when it ends ([`crate::Router::report_success`],
     /// [`crate::Router::report_failure`]), or a realtime session, whose success the host counts
-    /// only when it ended cleanly: the attempt counts its request and `total_tokens` now, and no
+    /// only when it ended cleanly: the attempt counts its request and `used` now, and no
     /// success.
     pub deferred: bool,
     /// Whether the attempt counts against the deployment's per-minute usage, when the host knows
@@ -343,10 +402,10 @@ pub struct Served<R> {
 }
 
 impl<R> Served<R> {
-    pub fn new(response: R, total_tokens: u64) -> Self {
+    pub fn new(response: R, used: TokensUsed) -> Self {
         Self {
             response,
-            total_tokens,
+            used,
             blocked: None,
             deferred: false,
             tracks_usage: None,
@@ -977,5 +1036,82 @@ mod tests {
     )]
     fn an_event_serializes_tagged_by_its_name(#[case] event: RouterEvent, #[case] expected: Value) {
         assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+    }
+
+    fn billed(
+        prompt_tokens: u64,
+        input: Value,
+        cache_read: Value,
+        cache_write: Value,
+        output: Value,
+        reasoning: u64,
+    ) -> Value {
+        json!({
+            "prompt_tokens": prompt_tokens, "input": input, "cache_read": cache_read,
+            "cache_write": cache_write, "output": output, "reasoning": reasoning,
+            "input_characters": 0, "input_images": 0, "input_audio_seconds": 0.0,
+            "input_video_seconds": 0.0, "queries": 0,
+        })
+    }
+
+    /// Each document is what `billed_usage` returned for a reply whose usage reported
+    /// `total_tokens`.
+    #[rstest]
+    #[case::chat_with_cache_reads_and_reasoning(
+        billed(
+            1200,
+            json!({"text": 176, "audio": 0, "image": 0, "video": 0}),
+            json!({"text": 1024, "audio": 0, "image": 0, "explicit": false}),
+            json!({"default": 0, "one_hour": 0, "twelve_hours": 0}),
+            json!({"text": 44, "audio": 0, "image": 0, "video": 0}),
+            256,
+        ),
+        1500
+    )]
+    #[case::chat_with_audio_output(
+        billed(
+            50,
+            json!({"text": 30, "audio": 20, "image": 0, "video": 0}),
+            json!({"text": 0, "audio": 0, "image": 0, "explicit": false}),
+            json!({"default": 0, "one_hour": 0, "twelve_hours": 0}),
+            json!({"text": 20, "audio": 100, "image": 0, "video": 0}),
+            0,
+        ),
+        170
+    )]
+    #[case::anthropic_with_cache_reads_and_writes(
+        billed(
+            2572,
+            json!({"text": 12, "audio": 0, "image": 0, "video": 0}),
+            json!({"text": 2048, "audio": 0, "image": 0, "explicit": false}),
+            json!({"default": 512, "one_hour": 0, "twelve_hours": 0}),
+            json!({"text": 40, "audio": 0, "image": 0, "video": 0}),
+            0,
+        ),
+        2612
+    )]
+    #[case::responses_with_cache_reads_and_reasoning(
+        billed(
+            900,
+            json!({"text": 388, "audio": 0, "image": 0, "video": 0}),
+            json!({"text": 512, "audio": 0, "image": 0, "explicit": false}),
+            json!({"default": 0, "one_hour": 0, "twelve_hours": 0}),
+            json!({"text": 72, "audio": 0, "image": 0, "video": 0}),
+            128,
+        ),
+        1100
+    )]
+    fn the_total_of_a_billed_usage_document_is_its_usages_total_tokens(
+        #[case] document: Value,
+        #[case] total_tokens: u64,
+    ) {
+        let used: TokensUsed = serde_json::from_value(json!({"billed": document})).unwrap();
+        assert_eq!(used.total(), total_tokens);
+    }
+
+    #[test]
+    fn a_usage_that_reported_only_its_total_counts_that_total() {
+        let used: TokensUsed = serde_json::from_value(json!({"total": 9})).unwrap();
+        assert_eq!(used.total(), 9);
     }
 }

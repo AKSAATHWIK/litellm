@@ -6,6 +6,7 @@
 use litellm_core_utils::core_helpers::usage_from_parts;
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_router_core::{Modalities, TokenUsage, TokensUsed};
 
 /// The tokens an event's `usage` counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -59,9 +60,16 @@ impl Counts {
         }
     }
 
-    /// The input plus the output, the input with the cache tokens Anthropic reports beside it.
-    pub(crate) fn total(self) -> u64 {
-        self.messages_usage().total_tokens
+    /// The counts as the usage document the router counts an answer's tokens by.
+    pub(crate) fn used(self) -> TokensUsed {
+        TokensUsed::Billed(TokenUsage {
+            prompt_tokens: self.messages_usage().prompt_tokens,
+            output: Modalities {
+                text: self.output_tokens.unwrap_or(0),
+                ..Modalities::default()
+            },
+            reasoning: 0,
+        })
     }
 }
 

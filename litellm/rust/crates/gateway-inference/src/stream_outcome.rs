@@ -248,9 +248,9 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                 cost.clone(),
             );
             async move {
-                let total_tokens = match outcome {
+                let used = match outcome {
                     Outcome::Ended(counted) | Outcome::Dropped(counted) => {
-                        counted.with_priced_output(cost.as_ref()).total()
+                        counted.with_priced_output(cost.as_ref()).used()
                     }
                     Outcome::Failed { error, .. } => {
                         return record_failure(&router, &*routing, &deployment, &error).await;
@@ -261,8 +261,8 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                     .report_success(
                         &*routing,
                         &deployment.id,
-                        total_tokens as f64,
-                        0.0,
+                        used,
+                        Some(0),
                         SuccessReport::default(),
                     )
                     .await;
@@ -346,11 +346,11 @@ mod tests {
             |_| {},
             move |outcome: Outcome<()>| {
                 sink.lock().push(match outcome {
-                    Outcome::Ended(counted) => Heard::Ended(counted.total()),
+                    Outcome::Ended(counted) => Heard::Ended(counted.used().total()),
                     Outcome::Failed { counted, error, .. } => {
-                        Heard::Failed(counted.total(), error.status, error.kind)
+                        Heard::Failed(counted.used().total(), error.status, error.kind)
                     }
-                    Outcome::Dropped(counted) => Heard::Dropped(counted.total()),
+                    Outcome::Dropped(counted) => Heard::Dropped(counted.used().total()),
                     Outcome::Abandoned => Heard::Abandoned,
                 });
                 async {}
