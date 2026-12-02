@@ -34,7 +34,6 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
-from litellm.integrations.SlackAlerting.budget_alert_delivery import InMemoryBudgetAlertReceipts
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.base_llm.managed_resources.utils import encode_unified_id, generate_unified_id_string
@@ -8585,7 +8584,6 @@ async def _run_internal_user_budget_alert(
     slack_alerting: Final = SlackAlerting(
         alerting=["webhook"],
         async_http_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_webhook)),
-        budget_alert_receipts=InMemoryBudgetAlertReceipts(),
     )
     alert_finished: Final = asyncio.Event()
 

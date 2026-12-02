@@ -69,14 +69,6 @@ from litellm.types.proxy.model_deprecation import (
 from ..email_alerting import budget_email_recipients, render_budget_email
 from ..email_templates.templates import *
 from .batching_handler import send_to_webhook, squash_payloads
-from .budget_alert_delivery import (
-    RECEIPT_PREFIX,
-    BudgetAlertDelivery,
-    BudgetAlertReceipts,
-    ConfigBudgetAlertReceipts,
-    InMemoryBudgetAlertReceipts,
-    PendingBudgetAlert,
-)
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -86,7 +78,7 @@ from .ms_teams import (
     build_ms_teams_payload,
     get_ms_teams_webhook_url,
 )
-from .utils import AlertDelivery, deliver_independently, process_slack_alerting_variables
+from .utils import AlertDelivery, deliver_independently, deliver_once, process_slack_alerting_variables
 
 if TYPE_CHECKING:
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -108,8 +100,6 @@ _ALERTING_CHANNEL_REQUIRED_ENV: Final = MappingProxyType(
 
 
 _JSON_HEADERS: Final = MappingProxyType({"Content-type": "application/json"})
-_RECEIPT_RETENTION: Final = timedelta(days=30)
-_BUDGET_ALERT_RETRY_INTERVAL_SECONDS: Final = 60.0
 
 
 def _digest(value: str) -> str:
@@ -119,26 +109,14 @@ def _digest(value: str) -> str:
 _Route: TypeAlias = Callable[[str, AlertDelivery], tuple[str, AlertDelivery]]
 
 
-def _unreceipted(destination: str, send: AlertDelivery) -> tuple[str, AlertDelivery]:
+def _without_dedup(destination: str, send: AlertDelivery) -> tuple[str, AlertDelivery]:
     return destination, send
 
 
-def _receipted(
-    delivery: BudgetAlertDelivery,
-    key_prefix: str,
-    message: str,
-    event: WebhookEvent,
-    now: datetime.datetime,
-    destination: str,
-    send: AlertDelivery,
+def _deduplicated(
+    cache: DualCache, key_prefix: str, remind_after_seconds: float, destination: str, send: AlertDelivery
 ) -> tuple[str, AlertDelivery]:
-    return destination, partial(
-        delivery.deliver,
-        key_prefix + destination,
-        PendingBudgetAlert(destination=destination, message=message, event=event),
-        send,
-        now,
-    )
+    return destination, partial(deliver_once, cache, key_prefix + destination, send, remind_after_seconds)
 
 
 class _SupportsLookup(Protocol):
@@ -179,7 +157,6 @@ class SlackAlerting(CustomBatchLogger):
         model_deprecations_enabled: Callable[[], Awaitable[bool]] = _model_deprecations_enabled,
         alert_type_config: dict[str, dict] | None = None,
         async_http_handler: AsyncHTTPHandler | None = None,
-        budget_alert_receipts: BudgetAlertReceipts | None = None,
         **kwargs,
     ):
         if alerting_threshold is None:
@@ -208,9 +185,6 @@ class SlackAlerting(CustomBatchLogger):
                 self.alert_type_config[key] = AlertTypeConfig(**val) if isinstance(val, dict) else val
         self.digest_buckets: dict[str, DigestEntry] = {}
         self.digest_lock = asyncio.Lock()
-        self.budget_alert_receipts: Final = budget_alert_receipts
-        self._local_budget_alert_receipts: Final = InMemoryBudgetAlertReceipts()
-        self._next_budget_alert_retry: float = 0.0
         super().__init__(**kwargs, flush_lock=self.flush_lock)
 
     def _ensure_periodic_flush_task(self) -> None:
@@ -719,19 +693,12 @@ class SlackAlerting(CustomBatchLogger):
             if self.alerting:
                 self._ensure_periodic_flush_task()
             route: Final = partial(
-                _receipted,
-                self._budget_alert_delivery(),
-                f"{RECEIPT_PREFIX}{type}:{event}:{_id}:",
-                message,
-                webhook_event,
-                datetime.datetime.now(datetime.timezone.utc),
+                _deduplicated,
+                self.internal_usage_cache,
+                f"budget_alerts:{event}:{_id}:",
+                self.alerting_args.budget_alert_ttl,
             )
-            await deliver_independently(
-                *(
-                    route(destination, send)
-                    for destination, send in self._budget_alert_destinations(webhook_event, message, route)
-                )
-            )
+            await deliver_independently(*self._budget_alert_destinations(webhook_event, message, route))
             return
         return
 
@@ -1485,35 +1452,27 @@ Model Info:
             verbose_proxy_logger.error("Error sending email alert %s", str(e))
             return False
 
-    def _budget_alert_delivery(self) -> BudgetAlertDelivery:
-        from litellm.proxy.proxy_server import prisma_client
-
-        receipts: Final = self.budget_alert_receipts or (
-            ConfigBudgetAlertReceipts(ConfigRepository(prisma_client, use_writer=True))
-            if prisma_client is not None
-            else self._local_budget_alert_receipts
-        )
-        return BudgetAlertDelivery(receipts, reminder=timedelta(seconds=self.alerting_args.budget_alert_ttl))
-
     def _budget_alert_destinations(
         self, event: WebhookEvent, message: str, route: _Route, level: Literal["Low", "Medium", "High"] = "High"
     ) -> tuple[tuple[str, AlertDelivery], ...]:
         """
-        Every destination this budget alert goes to, each as (stable destination id, send). Email is one destination
-        that looks up its recipients when sent and routes each address on its own, so a failed lookup is an email
-        failure (retried like any other) and never stops the other channels.
+        Every destination this budget alert goes to, each as (stable destination id, send). Email looks up its
+        recipients when sent and routes each address on its own, so a failed lookup never stops the other channels.
         """
         alerting: Final = self.alerting or ()
         chat_message: Final = self._format_chat_message(message, level, AlertType.budget_alerts, {}, {})
-        return (
+        channels: Final = (
             *((("webhook", partial(self.send_webhook_alert, webhook_event=event)),) if "webhook" in alerting else ()),
-            *((("email", partial(self._deliver_budget_emails, event, route)),) if "email" in alerting else ()),
             *(
                 ((MS_TEAMS_ALERTING_DESTINATION, partial(self._post_ms_teams_budget_alert, chat_message)),)
                 if MS_TEAMS_ALERTING_DESTINATION in alerting
                 else ()
             ),
             *(self._budget_slack_destinations(chat_message, message, level) if "slack" in alerting else ()),
+        )
+        return (
+            *(route(destination, send) for destination, send in channels),
+            *((("email", partial(self._deliver_budget_emails, event, route)),) if "email" in alerting else ()),
         )
 
     def _budget_slack_destinations(
@@ -1536,17 +1495,12 @@ Model Info:
             for each in ((url,) if isinstance(url, str) else url)
         )
 
-    async def _budget_email_destinations(self, event: WebhookEvent) -> tuple[tuple[str, AlertDelivery], ...]:
-        if "email" not in (self.alerting or ()):
-            return ()
-        return tuple(
-            ("email:" + _digest(address), partial(self._send_budget_email, event, address))
-            for address in await budget_email_recipients(event)
-        )
-
     async def _deliver_budget_emails(self, event: WebhookEvent, route: _Route) -> None:
         await deliver_independently(
-            *(route(destination, send) for destination, send in await self._budget_email_destinations(event))
+            *(
+                route("email:" + _digest(address), partial(self._send_budget_email, event, address))
+                for address in await budget_email_recipients(event)
+            )
         )
 
     async def _send_budget_email(self, event: WebhookEvent, address: str) -> bool:
@@ -1569,22 +1523,6 @@ Model Info:
 
     async def _post_alert(self, url: str, headers: Mapping[str, str], body: object) -> None:
         await self.async_http_handler.post(url=url, headers=dict(headers), data=json.dumps(body))
-
-    async def retry_budget_alerts(self) -> None:
-        """Resend budget alerts whose earlier delivery failed and whose backoff has elapsed; drop month-old receipts."""
-        delivery: Final = self._budget_alert_delivery()
-        now: Final = datetime.datetime.now(datetime.timezone.utc)
-
-        async def resend(key: str, alert: PendingBudgetAlert) -> AlertDelivery | None:
-            route: Final = partial(
-                _receipted, delivery, key.removesuffix(alert.destination), alert.message, alert.event, now
-            )
-            if alert.destination.startswith("email:"):
-                return dict(await self._budget_email_destinations(alert.event)).get(alert.destination)
-            return dict(self._budget_alert_destinations(alert.event, alert.message, route)).get(alert.destination)
-
-        await delivery.retry_due(resend, now)
-        await delivery.prune(now - _RECEIPT_RETENTION)
 
     async def send_alert(
         self,
@@ -1622,7 +1560,7 @@ Model Info:
         if alert_type not in self.alert_types:
             return
         if alert_type == AlertType.budget_alerts and user_info is not None:
-            await deliver_independently(*self._budget_alert_destinations(user_info, message, _unreceipted, level))
+            await deliver_independently(*self._budget_alert_destinations(user_info, message, _without_dedup, level))
             return
         formatted_message: Final = self._format_chat_message(message, level, alert_type, alerting_metadata, kwargs)
         await deliver_independently(
@@ -1849,12 +1787,6 @@ Model Info:
             except Exception as e:
                 verbose_proxy_logger.debug("Error flushing digest buckets: %s", e)
             await self.flush_queue()
-            if time.monotonic() >= self._next_budget_alert_retry:
-                self._next_budget_alert_retry = time.monotonic() + _BUDGET_ALERT_RETRY_INTERVAL_SECONDS
-                try:
-                    await self.retry_budget_alerts()
-                except Exception as e:  # noqa: BLE001  # a failed retry pass must not stop the flush loop
-                    verbose_proxy_logger.error("Alerting: budget alert retry pass failed: %r", e)
 
     async def async_log_success_event(
         self, kwargs, response_obj: object, start_time: datetime.datetime, end_time: datetime.datetime

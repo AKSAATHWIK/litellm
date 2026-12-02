@@ -18,7 +18,6 @@ import litellm
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import DualCache
 from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
-from litellm.integrations.SlackAlerting.budget_alert_delivery import InMemoryBudgetAlertReceipts
 from litellm.integrations.SlackAlerting.slack_alerting import DeploymentMetrics, SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
@@ -431,7 +430,7 @@ async def test_scheduled_daily_report_threads_the_pod_lock_manager_through():
     assert kwargs["pod_lock_manager"] is pod_lock_manager
 
 
-def _budget_alerting(alerting: list[str]) -> tuple[SlackAlerting, list[httpx.Request]]:
+def _budget_alerting(alerting: list[str], cache: DualCache | None = None) -> tuple[SlackAlerting, list[httpx.Request]]:
     received: Final[list[httpx.Request]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -441,9 +440,8 @@ def _budget_alerting(alerting: list[str]) -> tuple[SlackAlerting, list[httpx.Req
     alerts: Final = SlackAlerting(
         alerting=alerting,
         alert_types=[AlertType.budget_alerts],
-        internal_usage_cache=DualCache(),
+        internal_usage_cache=cache or DualCache(),
         async_http_handler=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
-        budget_alert_receipts=InMemoryBudgetAlertReceipts(),
     )
     alerts.periodic_started = True
     return alerts, received
@@ -1381,3 +1379,183 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
 
     assert delivered is False
 
+
+_TEAMS_URL: Final = "https://example.webhook.office.com/teams"
+_WEBHOOK_URL: Final = "https://alerts.example.com/hook"
+
+
+class _Mailbox:
+    def __init__(self) -> None:
+        self.delivered: Final[list[str]] = []
+        self.refusing = False
+
+    def __call__(self, *args: object, **kwargs: object) -> "_Mailbox":
+        return self
+
+    def __enter__(self) -> "_Mailbox":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def send_message(self, msg: object, from_addr: str, to_addrs: str) -> None:
+        if self.refusing:
+            raise ConnectionRefusedError("smtp server is down")
+        self.delivered.append(to_addrs)
+
+
+def _channels(monkeypatch: pytest.MonkeyPatch) -> _Mailbox:
+    mailbox: Final = _Mailbox()
+    for name, value in (
+        ("MS_TEAMS_WEBHOOK_URL", _TEAMS_URL),
+        ("WEBHOOK_URL", _WEBHOOK_URL),
+        ("SMTP_HOST", "127.0.0.1"),
+        ("SMTP_SENDER_EMAIL", "alerts@example.com"),
+        ("SMTP_TLS", "False"),
+    ):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("smtplib.SMTP", mailbox)
+    return mailbox
+
+
+def _posts_to(received: list[httpx.Request], url: str) -> int:
+    return [str(request.url) for request in received].count(url)
+
+
+def _team_members_with_emails(monkeypatch: pytest.MonkeyPatch, emails: tuple[str, ...]) -> None:
+    from litellm.proxy import proxy_server
+
+    members: Final = tuple({"user_id": f"u-{index}", "role": "user"} for index in range(len(emails)))
+    team_table: Final = MagicMock(find_unique=AsyncMock(return_value=MagicMock(members_with_roles=members)))
+    rows: Final = tuple({"user_email": email} for email in emails)
+    database: Final = MagicMock(litellm_teamtable=team_table, query_raw=AsyncMock(return_value=rows))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock(db=database))
+
+
+_TEAM_OVER_BUDGET: Final = CallInfo(
+    token="hashed-team-key",
+    spend=2,
+    max_budget=1,
+    team_id="team-1",
+    team_alias="research",
+    event_group=Litellm_EntityType.TEAM,
+)
+_KEY_OVER_BUDGET: Final = CallInfo(
+    token="hashed-owner-key", spend=2, max_budget=1, user_email="owner@example.com", event_group=Litellm_EntityType.KEY
+)
+
+
+@pytest.mark.asyncio
+async def test_team_budget_alert_emails_each_member_separately_and_posts_to_ms_teams(monkeypatch) -> None:
+    mailbox: Final = _channels(monkeypatch)
+    _team_members_with_emails(monkeypatch, ("a@example.com", "b@example.com"))
+    alerts, received = _budget_alerting(["ms_teams", "email"])
+
+    await alerts.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET)
+
+    assert sorted(mailbox.delivered) == ["a@example.com", "b@example.com"]
+    assert _posts_to(received, _TEAMS_URL) == 1
+
+
+@pytest.mark.parametrize("broken_email", ["sender_unset", "member_lookup_fails"])
+@pytest.mark.asyncio
+async def test_a_broken_email_channel_never_blocks_the_webhook_or_ms_teams(monkeypatch, broken_email) -> None:
+    mailbox: Final = _channels(monkeypatch)
+    _team_members_with_emails(monkeypatch, ("a@example.com",))
+    if broken_email == "sender_unset":
+        monkeypatch.delenv("SMTP_SENDER_EMAIL")
+    else:
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    alerts, received = _budget_alerting(["email", "webhook", "ms_teams"])
+
+    await alerts.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET)
+
+    assert mailbox.delivered == []
+    assert (_posts_to(received, _WEBHOOK_URL), _posts_to(received, _TEAMS_URL)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_failed_email_is_resent_by_the_next_refusal_without_a_second_teams_card(monkeypatch) -> None:
+    mailbox: Final = _channels(monkeypatch)
+    alerts, received = _budget_alerting(["ms_teams", "email"])
+    mailbox.refusing = True
+    await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+    mailbox.refusing = False
+
+    await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+
+    assert mailbox.delivered == ["owner@example.com"]
+    assert _posts_to(received, _TEAMS_URL) == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_alert_repeats_every_reminder_interval_while_still_over_budget(monkeypatch) -> None:
+    import time_machine
+
+    mailbox: Final = _channels(monkeypatch)
+    alerts, received = _budget_alerting(["ms_teams", "email"])
+    with time_machine.travel("2026-12-01T12:00:00Z", tick=False) as clock:
+        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+        clock.shift(23 * 3600)
+        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+        assert (_posts_to(received, _TEAMS_URL), len(mailbox.delivered)) == (1, 1)
+
+        clock.shift(3601)
+        await alerts.budget_alerts(type="token_budget", user_info=_KEY_OVER_BUDGET)
+
+    assert (_posts_to(received, _TEAMS_URL), len(mailbox.delivered)) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_pods_sharing_redis_send_each_budget_alert_once(monkeypatch, router_redis) -> None:
+    _channels(monkeypatch)
+    redis, _ = router_redis
+    first, first_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
+    second, second_received = _budget_alerting(["ms_teams"], DualCache(redis_cache=redis))
+
+    await asyncio.gather(
+        first.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET),
+        second.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET),
+    )
+
+    assert _posts_to(first_received, _TEAMS_URL) + _posts_to(second_received, _TEAMS_URL) == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_alert_already_sent_under_the_previous_release_marker_is_not_sent_again(monkeypatch) -> None:
+    _channels(monkeypatch)
+    alerts, received = _budget_alerting(["ms_teams"])
+    await alerts.internal_usage_cache.async_set_cache(key="budget_alerts:budget_crossed:team-1", value="SENT")
+
+    await alerts.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET)
+
+    assert received == []
+
+
+@pytest.mark.asyncio
+async def test_budget_alert_in_slack_digest_mode_is_summarized_once_without_a_nested_header(monkeypatch) -> None:
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T0/B0/X0")
+    alerts, received = _budget_alerting(["slack"])
+    alerts.update_values(alert_type_config={AlertType.budget_alerts.value: {"digest": True}})
+
+    await alerts.budget_alerts(type="team_budget", user_info=_TEAM_OVER_BUDGET)
+
+    assert received == []
+    (entry,) = alerts.digest_buckets.values()
+    assert entry["first_message"].startswith("Team Budget: Budget Crossed")
+
+
+@pytest.mark.asyncio
+async def test_enabling_a_channel_without_its_config_warns_at_startup(monkeypatch, caplog) -> None:
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    monkeypatch.setenv("MS_TEAMS_WEBHOOK_URL", _TEAMS_URL)
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        SlackAlerting(internal_usage_cache=DualCache()).update_values(alerting=["email", "ms_teams", "slack"])
+
+    assert "'email' is enabled but SMTP_HOST is not set" in caplog.text
+    assert "'slack' is enabled but SLACK_WEBHOOK_URL" in caplog.text
+    assert "'ms_teams'" not in caplog.text

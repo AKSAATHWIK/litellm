@@ -31,23 +31,3 @@ async def test_team_member_emails_are_the_set_emails_of_the_members_with_a_user_
     assert emails == ("a@example.com", "b@example.com")
     assert query_raw.await_args is not None
     assert query_raw.await_args.args[1] == ["u-1", "u-2"]
-
-
-@pytest.mark.asyncio
-async def test_deliveries_run_independently_and_failures_are_logged(caplog: pytest.LogCaptureFixture) -> None:
-    from litellm.integrations.SlackAlerting.utils import deliver_independently
-
-    delivered: Final[list[str]] = []
-
-    async def failing() -> None:
-        raise ValueError("Trying to use SMTP, but SMTP_SENDER_EMAIL is not set")
-
-    async def succeeding() -> None:
-        delivered.append("ms_teams")
-
-    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
-        await deliver_independently(("email", failing), ("disabled", None), ("ms_teams", succeeding))
-
-    assert delivered == ["ms_teams"]
-    assert "email delivery failed" in caplog.text
-    assert "SMTP_SENDER_EMAIL is not set" in caplog.text
