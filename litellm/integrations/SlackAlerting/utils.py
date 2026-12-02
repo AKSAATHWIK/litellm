@@ -3,10 +3,11 @@ Utils used for slack alerting
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.secret_managers.main import get_secret
 from litellm.types.integrations.slack_alerting import AlertType
@@ -17,6 +18,18 @@ if TYPE_CHECKING:
     Logging = _Logging
 else:
     Logging = Any
+
+
+async def deliver_independently(*deliveries: tuple[str, Awaitable[object] | None]) -> None:
+    """
+    Await the enabled (non-None) alert deliveries concurrently, so one channel failing never stops the others.
+    Each failure is logged with its channel name instead of propagating.
+    """
+    started: Final = tuple((channel, delivery) for channel, delivery in deliveries if delivery is not None)
+    results: Final = await asyncio.gather(*(delivery for _, delivery in started), return_exceptions=True)
+    for (channel, _), result in zip(started, results):
+        if isinstance(result, Exception):
+            verbose_proxy_logger.error("Alerting: %s delivery failed: %r", channel, result, exc_info=result)
 
 
 def process_slack_alerting_variables(

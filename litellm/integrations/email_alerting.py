@@ -2,6 +2,7 @@
 Functions for sending Email Alerts
 """
 
+import asyncio
 import os
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
@@ -26,10 +27,10 @@ def _query_raw_rows(
     return query_raw_rows(client.db, query, *args)
 
 
-async def get_all_team_member_emails(team_id: str | None = None) -> list:
+async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, ...]:
     verbose_logger.debug("Email Alerting: Getting all team members for team_id=%s", team_id)
     if team_id is None:
-        return []
+        return ()
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -42,7 +43,7 @@ async def get_all_team_member_emails(team_id: str | None = None) -> list:
     )
 
     if team_row is None:
-        return []
+        return ()
 
     _team_members: Final = team_row.members_with_roles
     verbose_logger.debug(
@@ -68,14 +69,9 @@ async def get_all_team_member_emails(team_id: str | None = None) -> list:
     verbose_logger.debug("Email Alerting: Got all Emails for team, emails=%s", _result)
 
     if _result is None:
-        return []
+        return ()
 
-    emails: Final = [
-        user.get("user_email")
-        for user in _result
-        if user and isinstance(user, dict) and user.get("user_email", None) is not None
-    ]
-    return emails
+    return tuple(email for user in _result if isinstance(email := user.get("user_email"), str) and email)
 
 
 async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
@@ -101,20 +97,16 @@ async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
     if email_support_contact is None:
         email_support_contact = LITELLM_SUPPORT_CONTACT
     recipient_emails: Final = await get_all_team_member_emails(_team_id)
-    recipient_emails_str: Final[str] = ",".join(recipient_emails)
-    verbose_logger.debug("Email Alerting: Sending team budget alert to %s", recipient_emails_str)
+    if not recipient_emails:
+        verbose_proxy_logger.warning(
+            "Email Alerting: no team member of team=%s has an email, skipping the team budget email", _team_id
+        )
+        return False
+    verbose_logger.debug("Email Alerting: Sending team budget alert to %s", recipient_emails)
 
     event_name: Final = webhook_event.event_message
     max_budget: Final = webhook_event.max_budget
-    email_html_content = "Alert from LiteLLM Server"
-
-    if recipient_emails_str is None:
-        verbose_proxy_logger.warning(
-            "Email Alerting: Trying to send email alert to no recipient, got recipient_emails=%s",
-            recipient_emails_str,
-        )
-
-    email_html_content = f"""
+    email_html_content: Final = f"""
     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" /> <br/><br/><br/>
 
     Budget Crossed for Team <b> {team_alias} </b> <br/> <br/>
@@ -129,16 +121,8 @@ async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
     The LiteLLM team <br />
     """
 
-    email_event: Final = {
-        "to": recipient_emails_str,
-        "subject": f"LiteLLM {event_name} for Team {team_alias}",
-        "html": email_html_content,
-    }
-
-    await send_email(
-        receiver_email=email_event["to"],
-        subject=email_event["subject"],
-        html=email_event["html"],
+    subject: Final = f"LiteLLM {event_name} for Team {team_alias}"
+    delivered: Final = await asyncio.gather(
+        *(send_email(receiver_email=email, subject=subject, html=email_html_content) for email in recipient_emails)
     )
-
-    return False
+    return all(delivered)

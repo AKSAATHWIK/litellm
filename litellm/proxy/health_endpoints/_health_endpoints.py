@@ -35,7 +35,6 @@ from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
     AlertType,
-    CallInfo,
     EnterpriseLicenseData,
     Litellm_EntityType,
     LiteLLM_UserTable,
@@ -587,7 +586,9 @@ async def health_services_endpoint(
                     "error": "Only proxy admins can trigger the webhook test alert."
                 }
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=webhook_non_admin_detail)
-            user_info: Final = CallInfo(
+            test_budget_event: Final = WebhookEvent(
+                event="budget_crossed",
+                event_message="Test Webhook Alert",
                 token=user_api_key_dict.token or "",
                 spend=1,
                 max_budget=0,
@@ -596,10 +597,7 @@ async def health_services_endpoint(
                 team_id=user_api_key_dict.team_id,
                 event_group=Litellm_EntityType.KEY,
             )
-            await proxy_logging_obj.budget_alerts(
-                type="user_budget",
-                user_info=user_info,
-            )
+            await proxy_logging_obj.slack_alerting_instance.send_webhook_alert(webhook_event=test_budget_event)
             return {
                 "status": "success",
                 "message": "Mock Webhook Alert sent, verify Webhook Alert Received",

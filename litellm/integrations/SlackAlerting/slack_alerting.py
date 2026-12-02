@@ -72,7 +72,7 @@ from .ms_teams import (
     MSTeamsQueueItem,
     get_ms_teams_webhook_url,
 )
-from .utils import process_slack_alerting_variables
+from .utils import deliver_independently, process_slack_alerting_variables
 
 if TYPE_CHECKING:
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -1433,13 +1433,21 @@ Model Info:
         if email_support_contact is None:
             email_support_contact = LITELLM_SUPPORT_CONTACT
 
+        if webhook_event.event_group == Litellm_EntityType.TEAM:
+            from litellm.integrations.email_alerting import send_team_budget_alert
+
+            return await send_team_budget_alert(webhook_event=webhook_event)
+
         event_name: Final = webhook_event.event_message
         recipient_email: Final = webhook_event.user_email
         user_name: Final = webhook_event.user_id
         max_budget: Final = webhook_event.max_budget
         email_html_content = "Alert from LiteLLM Server"
         if recipient_email is None:
-            verbose_proxy_logger.error("Trying to send email alert to no recipient", extra=webhook_event.dict())
+            verbose_proxy_logger.warning(
+                "Email Alerting: %s budget alert has no owner email, skipping the email", webhook_event.event_group
+            )
+            return False
 
         if webhook_event.event == "budget_crossed":
             email_html_content = f"""
@@ -1457,25 +1465,9 @@ Model Info:
             The LiteLLM team <br />
             """
 
-        webhook_event.model_dump_json()
-        email_event: Final = {
-            "to": recipient_email,
-            "subject": f"LiteLLM: {event_name}",
-            "html": email_html_content,
-        }
-
-        if recipient_email is not None:
-            await send_email(
-                receiver_email=recipient_email,
-                subject=email_event["subject"],
-                html=email_event["html"],
-            )
-        if webhook_event.event_group == Litellm_EntityType.TEAM:
-            from litellm.integrations.email_alerting import send_team_budget_alert
-
-            await send_team_budget_alert(webhook_event=webhook_event)
-
-        return False
+        return await send_email(
+            receiver_email=recipient_email, subject=f"LiteLLM: {event_name}", html=email_html_content
+        )
 
     async def send_alert(
         self,
@@ -1511,12 +1503,16 @@ Model Info:
         if self.alerting is not None and len(self.alerting) > 0:
             self._ensure_periodic_flush_task()
 
-        if "webhook" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
-            await self.send_webhook_alert(webhook_event=user_info)
-
-        if "email" in self.alerting and alert_type == "budget_alerts" and user_info is not None:
-            # only send budget alerts over Email
-            await self.send_email_alert_using_smtp(webhook_event=user_info, alert_type=alert_type)
+        if alert_type == "budget_alerts" and user_info is not None:
+            await deliver_independently(
+                ("webhook", self.send_webhook_alert(webhook_event=user_info) if "webhook" in self.alerting else None),
+                (
+                    "email",
+                    self.send_email_alert_using_smtp(webhook_event=user_info, alert_type=alert_type)
+                    if "email" in self.alerting
+                    else None,
+                ),
+            )
 
         send_to_slack: Final = "slack" in self.alerting
         send_to_ms_teams: Final = MS_TEAMS_ALERTING_DESTINATION in self.alerting

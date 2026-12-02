@@ -191,7 +191,7 @@ from litellm.integrations.custom_logger_v2.outcomes import (
 from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
-from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
+from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert, deliver_independently
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
@@ -4608,27 +4608,30 @@ class ProxyLogging:
         is_team_percentage_email: Final = (
             type == "max_budget_alert" and user_info.event_group == Litellm_EntityType.TEAM
         )
-        if (
+        should_send_chat_or_webhook: Final = (
             not is_team_percentage_email
             and self.alerting is not None
             and ("slack" in self.alerting or "ms_teams" in self.alerting or "webhook" in self.alerting)
-        ):
-            if self.slack_alerting_instance is not None:
-                await self.slack_alerting_instance.budget_alerts(
-                    type=type,
-                    user_info=user_info,
-                )
-
+        )
         # Call email_logging_instance if:
         # 1. "email" is in alerting config, OR
         # 2. It's a soft_budget alert with team-specific alert_emails (bypasses global alerting config)
         should_send_email = (self.alerting is not None and "email" in self.alerting) or is_soft_budget_with_alert_emails
 
-        if should_send_email and self.email_logging_instance is not None:
-            await self.email_logging_instance.budget_alerts(
-                type=type,
-                user_info=user_info,
-            )
+        await deliver_independently(
+            (
+                "slack/ms_teams/webhook",
+                self.slack_alerting_instance.budget_alerts(type=type, user_info=user_info)
+                if should_send_chat_or_webhook and self.slack_alerting_instance is not None
+                else None,
+            ),
+            (
+                "email",
+                self.email_logging_instance.budget_alerts(type=type, user_info=user_info)
+                if should_send_email and self.email_logging_instance is not None
+                else None,
+            ),
+        )
 
     async def alerting_handler(
         self,

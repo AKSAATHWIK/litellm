@@ -1828,6 +1828,31 @@ async def test_health_services_endpoint_newrelic_allows_proxy_admin(admin_role):
         mock_instance.async_health_check.assert_awaited_once()
 
 
+_TEST_WEBHOOK_URL: Final = "https://alerts.example.com/litellm"
+
+
+@contextmanager
+def _webhook_receiver(status_code: int) -> Iterator[list[httpx.Request]]:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    received: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(status_code)
+
+    alerting: Final = SlackAlerting(alerting=["webhook"])
+    alerting.async_http_handler = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    with (
+        patch.dict("os.environ", {"WEBHOOK_URL": _TEST_WEBHOOK_URL}),
+        patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
+            "litellm.proxy.proxy_server.proxy_logging_obj", SimpleNamespace(slack_alerting_instance=alerting)
+        ),
+    ):
+        yield received
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "role",
@@ -1840,25 +1865,14 @@ async def test_health_services_endpoint_newrelic_allows_proxy_admin(admin_role):
     ],
 )
 async def test_health_services_endpoint_webhook_blocks_non_admin(role):
-    """
-    /health/services?service=webhook fires a real budget_crossed alert for the
-    caller's user_id and writes the same dedup cache entry the auth-time user
-    budget alert uses, so a non-admin could suppress their own real alert for
-    the cache TTL. Only proxy admins may trigger it.
-    """
-    mock_proxy_logging = MagicMock()
-    mock_proxy_logging.budget_alerts = AsyncMock()
     user_api_key_dict = UserAPIKeyAuth(token="non-admin-token", user_id="non-admin-user", user_role=role)
 
-    with patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
-        "litellm.proxy.proxy_server.proxy_logging_obj",
-        mock_proxy_logging,
-    ):
+    with _webhook_receiver(200) as receiver:
         with pytest.raises(ProxyException) as exc_info:
             await health_services_endpoint(user_api_key_dict=user_api_key_dict, service="webhook")
 
     assert str(exc_info.value.code) == "403"
-    mock_proxy_logging.budget_alerts.assert_not_awaited()
+    assert receiver == []
 
 
 @pytest.mark.asyncio
@@ -1866,21 +1880,28 @@ async def test_health_services_endpoint_webhook_blocks_non_admin(role):
     "admin_role",
     [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY],
 )
-async def test_health_services_endpoint_webhook_allows_proxy_admin(admin_role):
-    mock_proxy_logging = MagicMock()
-    mock_proxy_logging.budget_alerts = AsyncMock()
+@pytest.mark.parametrize("receiver_status", [200, 204])
+async def test_health_services_endpoint_webhook_allows_proxy_admin(admin_role, receiver_status):
     user_api_key_dict = UserAPIKeyAuth(token="admin-token", user_id="admin-user", user_role=admin_role)
 
-    with patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
-        "litellm.proxy.proxy_server.proxy_logging_obj",
-        mock_proxy_logging,
-    ):
-        await health_services_endpoint(user_api_key_dict=user_api_key_dict, service="webhook")
+    with _webhook_receiver(receiver_status) as receiver:
+        result = await health_services_endpoint(user_api_key_dict=user_api_key_dict, service="webhook")
 
-    mock_proxy_logging.budget_alerts.assert_awaited_once()
-    sent = mock_proxy_logging.budget_alerts.await_args.kwargs
-    assert sent["type"] == "user_budget"
-    assert sent["user_info"].user_id == "admin-user"
+    assert result["status"] == "success"
+    sent = json.loads(receiver[-1].content)
+    assert sent["event"] == "budget_crossed"
+    assert sent["user_id"] == "admin-user"
+
+
+@pytest.mark.asyncio
+async def test_health_services_endpoint_webhook_reports_a_rejected_test_alert():
+    user_api_key_dict = UserAPIKeyAuth(token="admin-token", user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    with _webhook_receiver(503):
+        with pytest.raises(ProxyException) as exc_info:
+            await health_services_endpoint(user_api_key_dict=user_api_key_dict, service="webhook")
+
+    assert str(exc_info.value.code) == "503"
 
 
 @pytest.fixture(scope="function")

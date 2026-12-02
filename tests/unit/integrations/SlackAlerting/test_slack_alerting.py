@@ -1424,3 +1424,92 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     )
 
     assert delivered is False
+
+
+class _RecordingSMTP:
+    deliveries: Final[list[str]] = []
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def __enter__(self) -> "_RecordingSMTP":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def send_message(self, msg: object, from_addr: str, to_addrs: str) -> None:
+        if "," in to_addrs:
+            raise ValueError(f"one RCPT per address, got {to_addrs!r}")
+        _RecordingSMTP.deliveries.append(to_addrs)
+
+
+def _team_with_member_emails(monkeypatch: pytest.MonkeyPatch, emails: tuple[str, ...]) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+
+    members: Final = tuple({"user_id": f"u-{i}", "role": "user"} for i in range(len(emails)))
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(
+            db=SimpleNamespace(
+                litellm_teamtable=SimpleNamespace(
+                    find_unique=AsyncMock(return_value=SimpleNamespace(members_with_roles=members))
+                ),
+                query_raw=AsyncMock(return_value=tuple({"user_email": email} for email in emails)),
+            )
+        ),
+    )
+
+
+def _team_budget_crossed() -> CallInfo:
+    return CallInfo(
+        token="sk-test-mock-token-team",
+        spend=2,
+        max_budget=1,
+        team_id="team-1",
+        team_alias="research",
+        event_group=Litellm_EntityType.TEAM,
+    )
+
+
+def _email_and_teams_alerting(monkeypatch: pytest.MonkeyPatch) -> SlackAlerting:
+    monkeypatch.setenv("MS_TEAMS_WEBHOOK_URL", "https://example.webhook.office.com/teams")
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setattr("smtplib.SMTP", _RecordingSMTP)
+    _RecordingSMTP.deliveries.clear()
+    alerts: Final = SlackAlerting(
+        alerting=["ms_teams", "email"], alert_types=[AlertType.budget_alerts], internal_usage_cache=DualCache()
+    )
+    alerts.periodic_started = True
+    return alerts
+
+
+@pytest.mark.asyncio
+async def test_team_budget_alert_emails_every_member_and_reaches_ms_teams(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: Final = _email_and_teams_alerting(monkeypatch)
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.com")
+    _team_with_member_emails(monkeypatch, ("a@example.com", "b@example.com"))
+
+    await alerts.budget_alerts(type="team_budget", user_info=_team_budget_crossed())
+
+    assert sorted(_RecordingSMTP.deliveries) == ["a@example.com", "b@example.com"]
+    queue: Final = TypeAdapter(list[AlertQueueItem]).validate_python(attribute_or_none(alerts, "log_queue"))
+    assert [item["url"] for item in queue] == ["https://example.webhook.office.com/teams"]
+    assert "research" in json.dumps(queue[0]["payload"])
+
+
+@pytest.mark.asyncio
+async def test_failing_budget_email_does_not_block_the_ms_teams_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts: Final = _email_and_teams_alerting(monkeypatch)
+    monkeypatch.delenv("SMTP_SENDER_EMAIL", raising=False)
+    _team_with_member_emails(monkeypatch, ("a@example.com",))
+
+    await alerts.budget_alerts(type="team_budget", user_info=_team_budget_crossed())
+
+    assert _RecordingSMTP.deliveries == []
+    queue: Final = TypeAdapter(list[AlertQueueItem]).validate_python(attribute_or_none(alerts, "log_queue"))
+    assert [item["url"] for item in queue] == ["https://example.webhook.office.com/teams"]

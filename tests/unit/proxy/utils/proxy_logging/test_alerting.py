@@ -159,14 +159,16 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_slack_failure_raises(proxy_logging):
-    proxy_logging.alerting = ["slack"]
+async def test_budget_alerts_slack_failure_is_logged_and_still_sends_the_email(proxy_logging, caplog):
+    proxy_logging.alerting = ["slack", "email"]
     proxy_logging.slack_alerting_instance = MagicMock(
-        budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
+        budget_alerts=AsyncMock(side_effect=ConnectionError("slack is down"))
     )
-    proxy_logging.email_logging_instance = None
-    with pytest.raises(ConnectionError):
+    proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
+    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
         await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
+    proxy_logging.email_logging_instance.budget_alerts.assert_awaited_once()
+    assert "slack is down" in caplog.text
 
 
 # ---------------------------------------------------------------------------
