@@ -136,6 +136,11 @@ async fn deployment_sampling_params_sit_under_the_client_body(
     json!([{"type":"text","text":"be terse"},{"type":"text","text":5}]),
     json!([{"type":"text","text":"more"},{"type":"text","text":5}]),
 )]
+#[case::cache_surviving_system_text_after_malformed_first_block(
+    true,
+    json!([{"type":"text","text":7},{"type":"text","text":"be terse"}]),
+    json!("more"),
+)]
 #[tokio::test]
 async fn deployment_cache_points_reach_the_provider_as_breakpoints(
     #[case] drop_params: bool,
